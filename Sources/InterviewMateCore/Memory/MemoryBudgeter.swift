@@ -1,0 +1,730 @@
+import Foundation
+
+/// Deterministic token-budgeted builder (`~4 chars/token`) using Schwartzian-transform
+/// ranking and incremental line length accounting to synthesize:
+/// 1. `observerDigest` (`<= 450` tokens / `1,800` chars) for Tier-1 Silent Live Observer.
+/// 2. `reasonerBlock` (`<= 2,200` tokens / `8,800` chars) across 3 strict priority layers
+///    (Layer 1 Live Local `<= 600t` never starved, Layer 2 Active Prep `<= 700t`,
+///    Layer 3 Matched Global Memory `<= 900t`) for Tier-2 Selectable Reasoner.
+public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
+    public static let maxObserverTokens = 450
+    public static let maxObserverChars = maxObserverTokens * 4 // 1,800
+
+    public static let maxReasonerTokens = 2_200
+    public static let maxReasonerChars = maxReasonerTokens * 4 // 8,800
+
+    public static let layer1LiveMaxChars = 2_380    // <= 600 tokens (leaves room for separators)
+    public static let layer2PrepMaxChars = 2_780    // <= 700 tokens
+    public static let layer3GlobalMaxChars = 3_580  // <= 900 tokens
+
+    private static let stopWords: Set<String> = [
+        "the", "and", "for", "with", "that", "this", "from", "have", "what", "how",
+        "would", "could", "should", "about", "into", "your", "you", "our", "are",
+        "was", "were", "can", "will", "not", "but", "all", "any", "one", "two",
+        "when", "where", "why", "which", "who", "use", "using", "used", "make",
+        "does", "did", "been", "being", "than", "then", "them", "they", "their",
+    ]
+
+    public init() {}
+
+    public static func estimateTokens(for text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        return (text.count + 3) / 4
+    }
+
+    public func buildPromptContext(
+        global: GlobalMemory,
+        session: InterviewSessionMemory?,
+        mode: InterviewMode,
+        activeQuery: String?
+    ) -> MemoryPromptContext {
+        buildPromptContext(
+            global: global,
+            session: session,
+            mode: mode,
+            activeQuery: activeQuery,
+            preset: nil
+        )
+    }
+
+    public func buildPromptContext(
+        global: GlobalMemory,
+        session: InterviewSessionMemory?,
+        mode: InterviewMode,
+        activeQuery: String?,
+        preset: InterviewPresetProfile?
+    ) -> MemoryPromptContext {
+        let allowGlobal = preset?.usesGlobalMemory ?? true
+        let allowPrep = preset?.usesPrepBrief ?? true
+        let allowLive = preset?.usesLiveLocalMemory ?? true
+        let effectiveMode = preset?.interviewMode ?? mode
+        let effectiveGlobal = allowGlobal ? global : .empty
+
+        var effectiveSession = session
+        if !allowPrep {
+            effectiveSession?.prepBrief = nil
+            effectiveSession?.prepTopics = []
+        }
+        if !allowLive {
+            effectiveSession?.liveMemory = .empty
+        }
+
+        let keywords = extractKeywords(from: activeQuery, session: effectiveSession)
+
+        let rankedProjects: [ProjectMemoryCard]
+        let rankedDocuments: [ContextDocumentRecord]
+        if allowGlobal {
+            rankedProjects = rankProjects(
+                effectiveGlobal.projects,
+                matchedIDs: Set(effectiveSession?.prepBrief?.matchedProjectIDs ?? []),
+                keywords: keywords,
+                mode: effectiveMode
+            )
+            rankedDocuments = rankDocuments(
+                effectiveGlobal.documents,
+                hasCVText: !effectiveGlobal.cvText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                keywords: keywords,
+                mode: effectiveMode,
+                presetKind: preset?.kind
+            )
+        } else {
+            rankedProjects = []
+            rankedDocuments = []
+        }
+        let matchedProjectTitles = Array(rankedProjects.prefix(3).map(\.name))
+
+        let observerDigest = buildObserverDigest(
+            global: effectiveGlobal,
+            session: effectiveSession,
+            rankedProjects: rankedProjects,
+            rankedDocuments: rankedDocuments,
+            allowGlobal: allowGlobal,
+            allowPrep: allowPrep,
+            allowLive: allowLive
+        )
+
+        let layer1 = allowLive ? buildLayer1LiveMemory(session: effectiveSession) : ""
+        let layer2 = allowPrep ? buildLayer2PrepBrief(session: effectiveSession, keywords: keywords) : ""
+        let layer3 = allowGlobal
+            ? buildLayer3GlobalMemory(
+                global: effectiveGlobal,
+                session: effectiveSession,
+                rankedProjects: rankedProjects,
+                rankedDocuments: rankedDocuments,
+                keywords: keywords,
+                mode: effectiveMode,
+                presetKind: preset?.kind
+            )
+            : ""
+
+        // Assemble strictly in priority order: Layer 1 (never starved) -> Layer 2 -> Layer 3.
+        let nonEmptyLayers = [layer1, layer2, layer3].filter { !$0.isEmpty }
+        let rawReasoner = nonEmptyLayers.joined(separator: "\n\n")
+        let reasonerBlock = clamp(rawReasoner, maxChars: Self.maxReasonerChars)
+
+        if observerDigest.isEmpty && reasonerBlock.isEmpty {
+            return .empty
+        }
+
+        return MemoryPromptContext(
+            observerDigest: observerDigest,
+            reasonerBlock: reasonerBlock,
+            matchedProjectTitles: matchedProjectTitles,
+            estimatedObserverTokens: Self.estimateTokens(for: observerDigest),
+            estimatedReasonerTokens: Self.estimateTokens(for: reasonerBlock)
+        )
+    }
+
+    // MARK: - Observer Digest (<= 450 tokens / 1,800 chars)
+
+    private func buildObserverDigest(
+        global: GlobalMemory,
+        session: InterviewSessionMemory?,
+        rankedProjects: [ProjectMemoryCard],
+        rankedDocuments: [ContextDocumentRecord],
+        allowGlobal: Bool,
+        allowPrep: Bool,
+        allowLive: Bool
+    ) -> String {
+        var lines: [String] = []
+
+        if let session {
+            let hasSessionLive = allowLive && (
+                !session.liveMemory.candidateCommitments.isEmpty
+                    || !session.liveMemory.interviewerConstraints.isEmpty
+                    || !session.liveMemory.qaTakeaways.isEmpty
+            )
+            let hasSessionPrep = allowPrep && (
+                !session.prepTopics.isEmpty
+                    || !(session.prepBrief?.topicCheatsheets.isEmpty ?? true)
+            )
+            if allowGlobal || hasSessionLive || hasSessionPrep {
+                var headerParts: [String] = ["Round: \(session.displayTitle) (\(session.roundMode.displayName), \(session.status.displayName))"]
+                if allowGlobal {
+                    let level = global.targetLevel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !level.isEmpty {
+                        headerParts.append("Level: \(level)")
+                    }
+                }
+                lines.append(headerParts.joined(separator: " | "))
+            }
+
+            if allowPrep {
+                var topics: [String] = []
+                for topic in session.prepTopics {
+                    appendUnique(topic, to: &topics)
+                }
+                for sheet in session.prepBrief?.topicCheatsheets ?? [] {
+                    appendUnique(sheet.topic, to: &topics)
+                }
+                if !topics.isEmpty {
+                    lines.append(clamp("Prep Topics: " + topics.prefix(8).joined(separator: ", "), maxChars: 240))
+                }
+            }
+        } else if allowGlobal {
+            let level = global.targetLevel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !level.isEmpty {
+                lines.append("Target Level: \(level)")
+            }
+        }
+
+        if allowGlobal {
+            let projectNames = rankedProjects.prefix(6).map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !projectNames.isEmpty {
+                lines.append(clamp("Known Projects: " + projectNames.joined(separator: ", "), maxChars: 240))
+            }
+
+            let docTitles = rankedDocuments.prefix(4).map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !docTitles.isEmpty {
+                lines.append(clamp("Known Docs: " + docTitles.joined(separator: ", "), maxChars: 240))
+            }
+        }
+
+        if allowLive, let live = session?.liveMemory {
+            let topCommitments = live.candidateCommitments
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .suffix(5)
+            if !topCommitments.isEmpty {
+                lines.append("Live Commitments:")
+                for item in topCommitments {
+                    lines.append("- " + clamp(item, maxChars: 110))
+                }
+            }
+
+            let topConstraints = live.interviewerConstraints
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .suffix(5)
+            if !topConstraints.isEmpty {
+                lines.append("Interviewer Constraints:")
+                for item in topConstraints {
+                    lines.append("- " + clamp(item, maxChars: 110))
+                }
+            }
+        }
+
+        guard !lines.isEmpty else { return "" }
+        return clampLines(lines, maxChars: Self.maxObserverChars)
+    }
+
+    // MARK: - Layer 1: Live Local Memory (<= 600 tokens, Never Starved)
+
+    private func buildLayer1LiveMemory(session: InterviewSessionMemory?) -> String {
+        guard let live = session?.liveMemory else { return "" }
+
+        let commitments = live.candidateCommitments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .suffix(LiveLocalMemory.maxCandidateCommitments)
+        let constraints = live.interviewerConstraints
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .suffix(LiveLocalMemory.maxInterviewerConstraints)
+        let takeaways = live.qaTakeaways.suffix(5)
+
+        guard !commitments.isEmpty || !constraints.isEmpty || !takeaways.isEmpty else {
+            return ""
+        }
+
+        var lines: [String] = ["#### Live Local Session Memory (Highest Priority)"]
+
+        if !commitments.isEmpty {
+            lines.append("Candidate Commitments (NEVER contradict what the candidate already stated live):")
+            for item in commitments {
+                lines.append("- " + clamp(item, maxChars: 140))
+            }
+        }
+
+        if !constraints.isEmpty {
+            lines.append("Interviewer Constraints (Respect every requirement & pushback):")
+            for item in constraints {
+                lines.append("- " + clamp(item, maxChars: 140))
+            }
+        }
+
+        if !takeaways.isEmpty {
+            lines.append("Recent Q&A Takeaways:")
+            for item in takeaways {
+                let q = clamp(item.question.trimmingCharacters(in: .whitespacesAndNewlines), maxChars: 80)
+                let a = clamp(item.keyAnswerPoint.trimmingCharacters(in: .whitespacesAndNewlines), maxChars: 110)
+                guard !q.isEmpty || !a.isEmpty else { continue }
+                lines.append("- Q: \(q) -> \(a)")
+            }
+        }
+
+        return clampLines(lines, maxChars: Self.layer1LiveMaxChars)
+    }
+
+    // MARK: - Layer 2: Active Prep Brief (<= 700 tokens)
+
+    private func buildLayer2PrepBrief(
+        session: InterviewSessionMemory?,
+        keywords: Set<String>
+    ) -> String {
+        guard let prep = session?.prepBrief else { return "" }
+        let notes = prep.customPrepNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prep.topicCheatsheets.isEmpty || !notes.isEmpty || !prep.likelyQuestions.isEmpty else {
+            return ""
+        }
+
+        var lines: [String] = ["#### Active Prep Brief"]
+
+        if !prep.topicCheatsheets.isEmpty {
+            // Schwartzian transform: compute score once per cheatsheet before sorting.
+            let scoredSheets = prep.topicCheatsheets.enumerated().map { (offset, sheet) in
+                (offset: offset, sheet: sheet, score: scoreCheatsheet(sheet, keywords: keywords))
+            }
+            let topSheets = scoredSheets
+                .sorted { lhs, rhs in
+                    if lhs.score != rhs.score { return lhs.score > rhs.score }
+                    return lhs.offset < rhs.offset
+                }
+                .prefix(3)
+                .map(\.sheet)
+
+            for sheet in topSheets {
+                var details: [String] = []
+                if !sheet.keyAngles.isEmpty {
+                    details.append("Angles: " + sheet.keyAngles.prefix(3).joined(separator: "; "))
+                }
+                if !sheet.pitfallsToAvoid.isEmpty {
+                    details.append("Avoid: " + sheet.pitfallsToAvoid.prefix(2).joined(separator: "; "))
+                }
+                if !sheet.suggestedMetricsOrNumbers.isEmpty {
+                    details.append("Numbers: " + sheet.suggestedMetricsOrNumbers.prefix(2).joined(separator: "; "))
+                }
+                let line = "- **\(sheet.topic)**: " + details.joined(separator: " | ")
+                lines.append(clamp(line, maxChars: 520))
+            }
+        }
+
+        if !notes.isEmpty {
+            lines.append("Custom Prep Notes: " + clamp(notes, maxChars: 700))
+        }
+
+        let likely = prep.likelyQuestions
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .prefix(3)
+        if !likely.isEmpty {
+            lines.append("Anticipated Probes: " + likely.joined(separator: " | "))
+        }
+
+        return clampLines(lines, maxChars: Self.layer2PrepMaxChars)
+    }
+
+    // MARK: - Layer 3: Matched Global Memory (<= 900 tokens)
+
+    private func buildLayer3GlobalMemory(
+        global: GlobalMemory,
+        session: InterviewSessionMemory?,
+        rankedProjects: [ProjectMemoryCard],
+        rankedDocuments: [ContextDocumentRecord],
+        keywords: Set<String>,
+        mode: InterviewMode,
+        presetKind: InterviewPresetKind?
+    ) -> String {
+        let level = global.targetLevel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stack = global.coreTechStack
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let facts = global.permanentFacts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let trimmedCV = global.cvText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hasAnyGlobal = !level.isEmpty
+            || !stack.isEmpty
+            || !global.projects.isEmpty
+            || !global.stories.isEmpty
+            || !global.technicalNotes.isEmpty
+            || !facts.isEmpty
+            || !trimmedCV.isEmpty
+            || !rankedDocuments.isEmpty
+        guard hasAnyGlobal else { return "" }
+
+        var lines: [String] = []
+        var currentLength = 0
+
+        func addLine(_ line: String) {
+            currentLength += (lines.isEmpty ? 0 : 1) + line.count
+            lines.append(line)
+        }
+
+        func appendDocumentLines(limit: Int, perDocMaxChars: Int) {
+            for doc in rankedDocuments.prefix(limit) {
+                let pageSuffix = doc.pageCount.map { " (\($0)p)" } ?? ""
+                let title = doc.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? doc.filename
+                    : doc.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                var parts: [String] = []
+                let trimmedSummary = doc.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedSummary.isEmpty {
+                    parts.append(clamp(trimmedSummary, maxChars: 220))
+                }
+                let trimmedBody = doc.extractedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedBody.isEmpty,
+                   trimmedSummary.isEmpty || !trimmedBody.hasPrefix(trimmedSummary) {
+                    let excerptBudget = max(120, perDocMaxChars - (trimmedSummary.count + title.count + 48))
+                    parts.append("Excerpt: " + clamp(trimmedBody.replacingOccurrences(of: "\n", with: " "), maxChars: excerptBudget))
+                }
+                guard !parts.isEmpty else { continue }
+                addLine(
+                    clamp(
+                        "- Doc [\(doc.kind.displayName)] **\(title)**\(pageSuffix): " + parts.joined(separator: " | "),
+                        maxChars: perDocMaxChars
+                    )
+                )
+            }
+        }
+
+        addLine("#### Matched Global Candidate Memory")
+
+        var profileParts: [String] = []
+        if !level.isEmpty { profileParts.append("Target Level: \(level)") }
+        if !stack.isEmpty { profileParts.append("Core Stack: \(stack.prefix(12).joined(separator: ", "))") }
+        if !profileParts.isEmpty {
+            addLine(profileParts.joined(separator: " | "))
+        }
+
+        // In Research & Project Deep Dive, surface uploaded Research Decks & Project Briefs FIRST so they are never starved.
+        if presetKind == .researchDeepDive, !rankedDocuments.isEmpty {
+            appendDocumentLines(limit: 3, perDocMaxChars: 640)
+        }
+
+        // Projects (top 3 ranked)
+        for project in rankedProjects.prefix(3) {
+            var parts: [String] = []
+            let meta = [project.role, project.timeframe]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
+            let title = meta.isEmpty ? project.name : "\(project.name) (\(meta))"
+            if !project.techStack.isEmpty {
+                parts.append("Stack: \(project.techStack.prefix(6).joined(separator: ", "))")
+            }
+            if !project.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parts.append(clamp(project.summary.trimmingCharacters(in: .whitespacesAndNewlines), maxChars: 220))
+            }
+            if !project.metrics.isEmpty {
+                parts.append("Metrics: \(project.metrics.prefix(3).joined(separator: "; "))")
+            }
+            if !project.architectureDecisions.isEmpty {
+                parts.append("Arch: \(project.architectureDecisions.prefix(2).joined(separator: "; "))")
+            }
+            addLine(clamp("- Project **\(title)**: " + parts.joined(separator: " | "), maxChars: 480))
+        }
+
+        // Uploaded Context Documents for System Design & General/Behavioral presets (when not already placed first).
+        if presetKind != .researchDeepDive, !rankedDocuments.isEmpty {
+            let docBudget = (presetKind == .systemDesign || mode == .systemDesign) ? 480 : 380
+            appendDocumentLines(limit: 2, perDocMaxChars: docBudget)
+        }
+
+        // STAR Stories (prioritized in behavioral/general; still surface top matched story elsewhere)
+        let matchedStoryIDs = Set(session?.prepBrief?.matchedStoryIDs ?? [])
+        let rankedStories = rankStories(
+            global.stories,
+            matchedIDs: matchedStoryIDs,
+            keywords: keywords,
+            mode: mode
+        )
+        let storyLimit = (mode == .behavioral) ? 3 : (mode == .coding ? 1 : 2)
+        for story in rankedStories.prefix(storyLimit) {
+            var parts: [String] = []
+            if !story.themes.isEmpty {
+                parts.append("[\(story.themes.prefix(3).joined(separator: ", "))]")
+            }
+            if !story.situation.isEmpty { parts.append("S: \(clamp(story.situation, maxChars: 90))") }
+            if !story.action.isEmpty { parts.append("A: \(clamp(story.action, maxChars: 140))") }
+            if !story.result.isEmpty { parts.append("R: \(clamp(story.result, maxChars: 100))") }
+            if !story.metrics.isEmpty { parts.append("Metrics: \(story.metrics.prefix(2).joined(separator: "; "))") }
+            addLine(clamp("- Story **\(story.title)**: " + parts.joined(separator: " | "), maxChars: 440))
+        }
+
+        // Technical Notes (top 2 ranked)
+        let rankedNotes = rankTechnicalNotes(global.technicalNotes, keywords: keywords, mode: mode)
+        for note in rankedNotes.prefix(2) {
+            var parts: [String] = []
+            if !note.keyPoints.isEmpty {
+                parts.append("Points: \(note.keyPoints.prefix(3).joined(separator: "; "))")
+            }
+            if !note.tradeoffs.isEmpty {
+                parts.append("Trade-offs: \(note.tradeoffs.prefix(2).joined(separator: "; "))")
+            }
+            addLine(clamp("- Tech Note **\(note.topic)** (\(note.category)): " + parts.joined(separator: " | "), maxChars: 340))
+        }
+
+        // Permanent facts (up to 8)
+        if !facts.isEmpty {
+            addLine(clamp("Permanent Facts: " + facts.prefix(8).joined(separator: " • "), maxChars: 480))
+        }
+
+        // CV Excerpt fallback when structured cards are sparse or budget remains (incremental length tracking).
+        let remaining = Self.layer3GlobalMaxChars - currentLength - 18
+        if !trimmedCV.isEmpty && remaining >= 240 {
+            let cvBudget = min(1_400, remaining)
+            addLine("CV Excerpt: " + clamp(trimmedCV, maxChars: cvBudget))
+        }
+
+        return clampLines(lines, maxChars: Self.layer3GlobalMaxChars)
+    }
+
+    // MARK: - Relevance Ranking Helpers (Schwartzian Transform)
+
+    private func extractKeywords(from activeQuery: String?, session: InterviewSessionMemory?) -> Set<String> {
+        var combined: [String] = []
+        if let activeQuery, !activeQuery.isEmpty {
+            combined.append(activeQuery)
+        }
+        if let session {
+            combined.append(contentsOf: session.prepTopics)
+            if !session.roleTitle.isEmpty { combined.append(session.roleTitle) }
+            if !session.companyName.isEmpty { combined.append(session.companyName) }
+        }
+        let text = combined.joined(separator: " ").lowercased()
+        let rawTokens = text.components(separatedBy: CharacterSet.alphanumerics.inverted)
+        var result = Set<String>()
+        for token in rawTokens where token.count >= 3 && !Self.stopWords.contains(token) {
+            result.insert(token)
+        }
+        return result
+    }
+
+    private func keywordOverlapCount(in text: String, keywords: Set<String>) -> Int {
+        guard !keywords.isEmpty, !text.isEmpty else { return 0 }
+        let tokens = Set(text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted))
+        var count = 0
+        for kw in keywords where tokens.contains(kw) {
+            count += 1
+        }
+        return count
+    }
+
+    private func rankProjects(
+        _ projects: [ProjectMemoryCard],
+        matchedIDs: Set<UUID>,
+        keywords: Set<String>,
+        mode: InterviewMode
+    ) -> [ProjectMemoryCard] {
+        let scored = projects.enumerated().map { (offset, card) in
+            (offset: offset, card: card, score: scoreProject(card, matchedIDs: matchedIDs, keywords: keywords, mode: mode))
+        }
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.card)
+    }
+
+    private func scoreProject(
+        _ project: ProjectMemoryCard,
+        matchedIDs: Set<UUID>,
+        keywords: Set<String>,
+        mode: InterviewMode
+    ) -> Int {
+        var score = 0
+        if matchedIDs.contains(project.id) { score += 50 }
+        if mode == .systemDesign || mode == .coding { score += 8 }
+        let titleFields = ([project.name, project.role] + project.tags + project.techStack).joined(separator: " ")
+        let bodyFields = ([project.summary] + project.metrics + project.architectureDecisions).joined(separator: " ")
+        score += keywordOverlapCount(in: titleFields, keywords: keywords) * 15
+        score += keywordOverlapCount(in: bodyFields, keywords: keywords) * 6
+        return score
+    }
+
+    private func rankStories(
+        _ stories: [StoryMemoryCard],
+        matchedIDs: Set<UUID>,
+        keywords: Set<String>,
+        mode: InterviewMode
+    ) -> [StoryMemoryCard] {
+        let scored = stories.enumerated().map { (offset, card) in
+            (offset: offset, card: card, score: scoreStory(card, matchedIDs: matchedIDs, keywords: keywords, mode: mode))
+        }
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.card)
+    }
+
+    private func scoreStory(
+        _ story: StoryMemoryCard,
+        matchedIDs: Set<UUID>,
+        keywords: Set<String>,
+        mode: InterviewMode
+    ) -> Int {
+        var score = 0
+        if matchedIDs.contains(story.id) { score += 50 }
+        if mode == .behavioral { score += 20 } else if mode == .general { score += 5 }
+        let headerFields = ([story.title] + story.themes).joined(separator: " ")
+        let bodyFields = ([story.situation, story.task, story.action, story.result, story.takeaway] + story.metrics).joined(separator: " ")
+        score += keywordOverlapCount(in: headerFields, keywords: keywords) * 14
+        score += keywordOverlapCount(in: bodyFields, keywords: keywords) * 5
+        return score
+    }
+
+    private func rankTechnicalNotes(
+        _ notes: [TechnicalNoteCard],
+        keywords: Set<String>,
+        mode: InterviewMode
+    ) -> [TechnicalNoteCard] {
+        let scored = notes.enumerated().map { (offset, card) in
+            (offset: offset, card: card, score: scoreTechnicalNote(card, keywords: keywords, mode: mode))
+        }
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.card)
+    }
+
+    private func scoreTechnicalNote(
+        _ note: TechnicalNoteCard,
+        keywords: Set<String>,
+        mode: InterviewMode
+    ) -> Int {
+        var score = 0
+        if mode == .systemDesign || mode == .coding { score += 6 }
+        let header = ([note.topic, note.category] + note.tags).joined(separator: " ")
+        let body = (note.keyPoints + note.tradeoffs).joined(separator: " ")
+        score += keywordOverlapCount(in: header, keywords: keywords) * 14
+        score += keywordOverlapCount(in: body, keywords: keywords) * 5
+        return score
+    }
+
+    private func rankDocuments(
+        _ documents: [ContextDocumentRecord],
+        hasCVText: Bool,
+        keywords: Set<String>,
+        mode: InterviewMode,
+        presetKind: InterviewPresetKind?
+    ) -> [ContextDocumentRecord] {
+        let eligible = documents.filter { doc in
+            if hasCVText && doc.kind == .cvResume {
+                return false
+            }
+            return !doc.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !doc.extractedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let scored = eligible.enumerated().map { (offset, doc) in
+            (
+                offset: offset,
+                doc: doc,
+                score: scoreDocument(doc, keywords: keywords, mode: mode, presetKind: presetKind)
+            )
+        }
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.doc)
+    }
+
+    private func scoreDocument(
+        _ doc: ContextDocumentRecord,
+        keywords: Set<String>,
+        mode: InterviewMode,
+        presetKind: InterviewPresetKind?
+    ) -> Int {
+        var score = 0
+        if presetKind == .researchDeepDive {
+            switch doc.kind {
+            case .researchDeck: score += 60
+            case .projectBrief: score += 45
+            case .architectureDoc: score += 35
+            case .notes: score += 15
+            case .cvResume: score += 5
+            }
+        } else if presetKind == .systemDesign || mode == .systemDesign {
+            switch doc.kind {
+            case .architectureDoc: score += 50
+            case .projectBrief: score += 35
+            case .researchDeck: score += 25
+            case .notes: score += 15
+            case .cvResume: score += 5
+            }
+        } else {
+            switch doc.kind {
+            case .projectBrief, .researchDeck, .architectureDoc: score += 20
+            case .notes: score += 12
+            case .cvResume: score += 5
+            }
+        }
+
+        let headerFields = [doc.title, doc.filename, doc.kind.displayName].joined(separator: " ")
+        let bodyFields = doc.summary + " " + String(doc.extractedText.prefix(2_500))
+        score += keywordOverlapCount(in: headerFields, keywords: keywords) * 16
+        score += keywordOverlapCount(in: bodyFields, keywords: keywords) * 6
+        return score
+    }
+
+    private func scoreCheatsheet(_ sheet: TopicCheatsheet, keywords: Set<String>) -> Int {
+        let header = sheet.topic
+        let body = (sheet.keyAngles + sheet.pitfallsToAvoid + sheet.suggestedMetricsOrNumbers).joined(separator: " ")
+        return keywordOverlapCount(in: header, keywords: keywords) * 15
+            + keywordOverlapCount(in: body, keywords: keywords) * 5
+    }
+
+    // MARK: - String Budgeting Helpers
+
+    private func appendUnique(_ raw: String, to list: inout [String]) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !list.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            list.append(trimmed)
+        }
+    }
+
+    private func clamp(_ text: String, maxChars: Int) -> String {
+        guard maxChars > 0 else { return "" }
+        guard text.count > maxChars else { return text }
+        guard maxChars > 3 else { return String(text.prefix(maxChars)) }
+        return String(text.prefix(maxChars - 3)) + "..."
+    }
+
+    private func clampLines(_ lines: [String], maxChars: Int) -> String {
+        var kept: [String] = []
+        var total = 0
+        for line in lines {
+            let separatorCost = kept.isEmpty ? 0 : 1
+            if total + separatorCost + line.count <= maxChars {
+                kept.append(line)
+                total += separatorCost + line.count
+            } else {
+                let remaining = maxChars - total - separatorCost
+                if remaining >= 24 {
+                    kept.append(clamp(line, maxChars: remaining))
+                }
+                break
+            }
+        }
+        return kept.joined(separator: "\n")
+    }
+}

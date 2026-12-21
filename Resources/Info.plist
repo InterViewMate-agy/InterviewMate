@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>InterviewMate</string>
+    <key>CFBundleExecutable</key>
+    <string>InterviewMate</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.interviewmate.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>InterviewMate</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.3</string>
+    <key>CFBundleVersion</key>
+    <string>3</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>InterviewMate captures system audio via CoreAudio Process Tap to hear interviewer questions without activating screen-sharing recording indicators.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>InterviewMate uses your microphone to transcribe interview conversations in real time.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>InterviewMate uses speech recognition to transcribe spoken interview questions in real time.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>InterviewMate uses Screen &amp; System Audio Recording to capture interviewer audio and optional screen context for interview assistance.</string>
+</dict>
+</plist>

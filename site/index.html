@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>InterviewMate — Invisible Native macOS Interview Copilot</title>
+    <meta
+      name="description"
+      content="Prepare in a calm macOS studio. Switch into an ambient, zero-footprint stealth capsule under your webcam powered by Gemini 4+ when the interview begins."
+    />
+    <link rel="icon" type="image/svg+xml" href="assets/logo.svg" />
+    <link rel="icon" type="image/png" sizes="64x64" href="assets/favicon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-nav">
+      <div class="container nav-inner">
+        <a class="brand" href="#">
+          <img src="assets/logo.png" alt="InterviewMate icon" width="28" height="28" />
+          <span>InterviewMate</span>
+        </a>
+
+        <div class="nav-right">
+          <nav class="nav-links" aria-label="Primary">
+            <a href="#modes">Modes</a>
+            <a href="#presets">Presets</a>
+            <a href="#install">Install</a>
+          </nav>
+          <a
+            class="btn btn-nav"
+            href="https://github.com/InterViewMate-agy/InterviewMate/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Download v0.0.3
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- Hero & Framed Showcase -->
+      <section class="hero">
+        <div class="container">
+          <div class="eyebrow">
+            <span class="stealth-dot" aria-hidden="true"></span>
+            <span>Native macOS · Ambient Gemini 4+ · v0.0.3</span>
+          </div>
+
+          <h1>Invisible when<br />it counts.</h1>
+
+          <p class="hero-sub">
+            Prepare in a calm macOS studio. Switch into an ambient, zero-footprint stealth capsule under your webcam
+            when the interview begins.
+          </p>
+
+          <div class="hero-actions">
+            <a
+              class="btn btn-primary"
+              href="https://github.com/InterViewMate-agy/InterviewMate/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Download v0.0.3
+            </a>
+            <a class="btn btn-quiet" href="#modes">Explore Modes</a>
+          </div>
+
+          <div class="showcase" aria-label="Application showcase">
+            <div class="segmented" role="tablist" aria-label="Choose view">
+              <button
+                class="seg-btn is-active"
+                id="slide-tab-0"
+                role="tab"
+                aria-selected="true"
+                aria-controls="stage-panel"
+                tabindex="0"
+                data-slide-index="0"
+                type="button"
+              >
+                Whisper Ribbon
+              </button>
+              <button
+                class="seg-btn"
+                id="slide-tab-1"
+                role="tab"
+                aria-selected="false"
+                aria-controls="stage-panel"
+                tabindex="-1"
+                data-slide-index="1"
+                type="button"
+              >
+                Ambient Capsule
+              </button>
+              <button
+                class="seg-btn"
+                id="slide-tab-2"
+                role="tab"
+                aria-selected="false"
+                aria-controls="stage-panel"
+                tabindex="-1"
+                data-slide-index="2"
+                type="button"
+              >
+                Frosted Glass
+              </button>
+              <button
+                class="seg-btn"
+                id="slide-tab-3"
+                role="tab"
+                aria-selected="false"
+                aria-controls="stage-panel"
+                tabindex="-1"
+                data-slide-index="3"
+                type="button"
+              >
+                Expanded HUD
+              </button>
+              <button
+                class="seg-btn"
+                id="slide-tab-4"
+                role="tab"
+                aria-selected="false"
+                aria-controls="stage-panel"
+                tabindex="-1"
+                data-slide-index="4"
+                type="button"
+              >
+                Maintenance Studio
+              </button>
+            </div>
+
+            <div class="stage-panel" id="stage-panel" role="tabpanel" aria-labelledby="slide-tab-0" tabindex="0">
+              <div class="stage-bezel is-whisper" id="stage-bezel">
+                <div class="desktop-ambient-chrome" aria-hidden="true">
+                  <div class="desktop-menubar">
+                    <div class="desktop-notch">
+                      <span class="desktop-cam-dot"></span>
+                    </div>
+                  </div>
+                  <div class="desktop-editor-silhouette">
+                    <div class="editor-line w-38"></div>
+                    <div class="editor-line w-62"></div>
+                    <div class="editor-line w-50 indent-1"></div>
+                    <div class="editor-line w-74 indent-1"></div>
+                    <div class="editor-line w-44 indent-2"></div>
+                    <div class="editor-line w-58 indent-1"></div>
+                    <div class="editor-line w-28"></div>
+                  </div>
+                </div>
+                <img
+                  id="stage-img"
+                  src="assets/v3-ambient-whisper.png"
+                  alt="InterviewMate 560×104 Matte Obsidian Whisper Ribbon displaying a 1-line Lead cue, supporting bullet, TTL hairline, and Expand control"
+                  width="1120"
+                  height="208"
+                />
+              </div>
+
+              <p class="stage-caption" id="stage-caption" aria-live="polite">
+                Ambient Whisper Ribbon — slips out under the camera for instant Lead hooks and proactive micro-cues, then auto-recedes cleanly.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 1: Two Modes, Zero Accidents -->
+      <section class="section" id="modes">
+        <div class="container">
+          <div class="section-intro">
+            <div class="section-label">Architecture</div>
+            <h2>Two modes, zero accidents.</h2>
+            <p>
+              Configuration belongs in a normal window before the call. Live assistance belongs in a locked, invisible
+              overlay that can never leak onto a screen share.
+            </p>
+          </div>
+
+          <div class="modes-grid">
+            <article class="mode-card">
+              <div class="mode-kicker is-accent">Before &amp; After the Call</div>
+              <h3>Maintenance Studio</h3>
+              <p>
+                A spacious, standard macOS window for everything you prepare ahead of time and review once the call
+                ends.
+              </p>
+              <ul class="mode-points">
+                <li><strong>API &amp; Gemini 4+ Fallback Chain</strong> stored in Keychain with ordered pre-first-token failover.</li>
+                <li><strong>Context Document Library</strong> for CVs, research decks, and architecture PDFs with SHA-256 update diffs.</li>
+                <li><strong>Prep Sessions &amp; Confirmed Review</strong> — Global Memory never mutates without explicit approval.</li>
+                <li><strong>Multi-Display Routing</strong> pinning HUD placement and screen-capture monitor independently.</li>
+              </ul>
+            </article>
+
+            <article class="mode-card">
+              <div class="mode-kicker">
+                <span class="stealth-dot" aria-hidden="true"></span>
+                <span>During the Interview</span>
+              </div>
+              <h3>Locked Interview Mode</h3>
+              <p>
+                An ambient, zero-footprint stealth surface built on AppKit and CoreAudio — morphing quietly below your
+                webcam while staying absent from screen shares.
+              </p>
+              <ul class="mode-points">
+                <li><strong>Whisper-First Top-Center</strong> morphs smoothly from capsule to 1–2 line Whisper Ribbon to full HUD in <strong>Matte Obsidian</strong> or <strong>Frosted Glass</strong>.</li>
+                <li><strong>Ghost Dim &amp; Auto-Recede</strong> softly fades while you speak or code, wakes on hover (zero Accessibility), and pauses while reading.</li>
+                <li><strong>WindowServer Excluded &amp; Locked</strong> (<code>cgSharingState = 0</code>) with zero Dock/Menu Bar/shadow footprint and <strong>1.5s Hold-to-Exit</strong> guard.</li>
+                <li><strong>CoreAudio Process Tap + Proactive Whispers</strong> hears the interviewer with no persistent capture stream while surfacing timely micro-cues.</li>
+              </ul>
+            </article>
+          </div>
+
+          <div class="fact-strip" aria-label="Core engineering guarantees">
+            <div class="fact-cell">
+              <div class="fact-value">0 px</div>
+              <div class="fact-desc">Visible on Zoom, Meet, Teams, Slack, Discord, or OBS screen shares.</div>
+            </div>
+            <div class="fact-cell">
+              <div class="fact-value">Gemini 4+</div>
+              <div class="fact-desc">Silent <code>gemini-4-live</code> whispers &amp; observer + Carbon, Neon &amp; Hydrogen chain.</div>
+            </div>
+            <div class="fact-cell">
+              <div class="fact-value">Top-Center</div>
+              <div class="fact-desc">Webcam-aligned ambient capsule, multi-display routing &amp; Frosted Glass option.</div>
+            </div>
+            <div class="fact-cell">
+              <div class="fact-value">19 Hotkeys</div>
+              <div class="fact-desc">Native Carbon global shortcuts requiring zero Accessibility permissions.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: Tuned for Every Round -->
+      <section class="section" id="presets">
+        <div class="container">
+          <div class="section-intro">
+            <div class="section-label">Interview Presets</div>
+            <h2>Tuned for every round.</h2>
+            <p>
+              Each preset sets its own prompt rubric, memory boundary, Gemini 4+ model chain, and one-click refinement
+              chips before you lock into stealth.
+            </p>
+          </div>
+
+          <div class="preset-bar">
+            <div class="segmented" role="tablist" aria-label="Interview presets">
+              <button
+                class="seg-btn is-active"
+                id="preset-tab-0"
+                role="tab"
+                aria-selected="true"
+                aria-controls="preset-panel"
+                tabindex="0"
+                data-preset-index="0"
+                type="button"
+              >
+                LeetCode &amp; DSA
+              </button>
+              <button
+                class="seg-btn"
+                id="preset-tab-1"
+                role="tab"
+                aria-selected="false"
+                aria-controls="preset-panel"
+                tabindex="-1"
+                data-preset-index="1"
+                type="button"
+              >
+                System Design
+              </button>
+              <button
+                class="seg-btn"
+                id="preset-tab-2"
+                role="tab"
+                aria-selected="false"
+                aria-controls="preset-panel"
+                tabindex="-1"
+                data-preset-index="2"
+                type="button"
+              >
+                Behavioral
+              </button>
+              <button
+                class="seg-btn"
+                id="preset-tab-3"
+                role="tab"
+                aria-selected="false"
+                aria-controls="preset-panel"
+                tabindex="-1"
+                data-preset-index="3"
+                type="button"
+              >
+                Research Deep Dive
+              </button>
+              <button
+                class="seg-btn"
+                id="preset-tab-4"
+                role="tab"
+                aria-selected="false"
+                aria-controls="preset-panel"
+                tabindex="-1"
+                data-preset-index="4"
+                type="button"
+              >
+                General
+              </button>
+            </div>
+          </div>
+
+          <div class="preset-panel" id="preset-panel" role="tabpanel" aria-labelledby="preset-tab-0">
+            <div class="preset-panel-head">
+              <h3 id="preset-name">LeetCode &amp; DSA</h3>
+              <span class="preset-mode-note" id="preset-mode-note">Coding · Medium Thinking</span>
+            </div>
+
+            <div class="preset-attrs">
+              <div>
+                <div class="attr-label">Prompt Focus</div>
+                <p class="attr-value" id="preset-focus">
+                  Optimal DSA patterns, from-scratch ML primitives (NumPy/PyTorch tensor shapes &amp; stability), progressive systems coding, and crisp Big-O proofs.
+                </p>
+              </div>
+              <div>
+                <div class="attr-label">Memory Policy</div>
+                <p class="attr-value" id="preset-memory">
+                  Live Local Only — Global Memory &amp; Prep Brief automatically excluded to prevent CV noise.
+                </p>
+              </div>
+              <div>
+                <div class="attr-label">Default Gemini 4+ Chain</div>
+                <p class="attr-value is-mono" id="preset-chain">
+                  gemini-4-neon → gemini-4-hydrogen → gemini-4-carbon
+                </p>
+              </div>
+              <div>
+                <div class="attr-label">Quick Chips</div>
+                <div class="chip-row" id="preset-chips">
+                  <span class="quiet-chip">Debug Screen</span>
+                  <span class="quiet-chip">Optimize Big-O</span>
+                  <span class="quiet-chip">Edge Cases</span>
+                  <span class="quiet-chip">Dry-Run Trace</span>
+                  <span class="quiet-chip">Follow-Up Scale</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Install & Shortcuts -->
+      <section class="section" id="install">
+        <div class="container">
+          <div class="section-intro">
+            <div class="section-label">Get Started</div>
+            <h2>Ready in under a minute.</h2>
+            <p>
+              Native Apple Silicon binary for macOS 14.0+ (macOS 14.2+ recommended for CoreAudio Process Tap system
+              audio).
+            </p>
+          </div>
+
+          <div class="install-grid">
+            <div class="panel-card">
+              <h3>Install v0.0.3</h3>
+              <p class="panel-sub">Native Apple Silicon macOS Installer (<code>.pkg</code>) — installs straight into <code>/Applications</code>.</p>
+
+              <ol class="steps-list">
+                <li class="step-row">
+                  <span class="step-num">1</span>
+                  <div class="step-body">
+                    <div class="step-title">Download the macOS installer (<code>.pkg</code>)</div>
+                    <p class="step-desc">
+                      Grab <code>InterviewMate-v0.0.3-macos-arm64.pkg</code> (or portable <code>.zip</code>) from
+                      <a
+                        href="https://github.com/InterViewMate-agy/InterviewMate/releases/latest"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        >GitHub Releases</a
+                      >.
+                    </p>
+                  </div>
+                </li>
+
+                <li class="step-row">
+                  <span class="step-num">2</span>
+                  <div class="step-body">
+                    <div class="step-title">Install to <code>/Applications</code> &amp; clear quarantine once</div>
+                    <p class="step-desc">For ad-hoc signed releases, run once in Terminal (or approve via System Settings → Privacy &amp; Security):</p>
+                    <div class="cmd-box">
+                      <code id="quarantine-cmd">sudo installer -pkg ~/Downloads/InterviewMate-v0.0.3-macos-arm64.pkg -target / &amp;&amp; sudo xattr -dr com.apple.quarantine /Applications/InterviewMate.app</code>
+                      <button class="copy-btn" id="copy-quarantine-btn" type="button">Copy</button>
+                    </div>
+                  </div>
+                </li>
+
+                <li class="step-row">
+                  <span class="step-num">3</span>
+                  <div class="step-body">
+                    <div class="step-title">Configure in Maintenance Studio → Enter Stealth Mode</div>
+                    <p class="step-desc">
+                      Save your Google AI Studio key, pick a preset and display routing, then launch into Locked
+                      Interview Mode.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+
+              <p class="source-footnote">
+                Prefer building from Swift 6 source? Run <code>./Scripts/package_pkg.sh release</code> from the
+                <a
+                  href="https://github.com/InterViewMate-agy/InterviewMate"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  >GitHub repository</a
+                >.
+              </p>
+            </div>
+
+            <div class="panel-card">
+              <h3>Global Shortcuts</h3>
+              <p class="panel-sub">Active in Locked Interview Mode — zero Accessibility permission required.</p>
+
+              <div class="shortcut-list" id="shortcut-list">
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Show / Hide Stealth HUD</span>
+                  <kbd class="keycap">⌥⇧H</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Expand / Collapse Ambient HUD</span>
+                  <kbd class="keycap">⌥⇧Z</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Dismiss / Recall Whisper</span>
+                  <kbd class="keycap">⌥⇧W</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Answer Now</span>
+                  <kbd class="keycap">⌥⇧A</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Capture Screen &amp; Solve</span>
+                  <kbd class="keycap">⌥⇧S</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Debug Screen &amp; Code Diff</span>
+                  <kbd class="keycap">⌥⇧D</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Move HUD to Next Display</span>
+                  <kbd class="keycap">⌥⇧M</kbd>
+                </div>
+                <div class="shortcut-row">
+                  <span class="shortcut-name">Toggle Click-Through</span>
+                  <kbd class="keycap">⌥⇧T</kbd>
+                </div>
+
+                <!-- Remaining 11 shortcuts revealed on click -->
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Stage Screenshot (1–5 in RAM)</span>
+                  <kbd class="keycap">⌥⇧Q</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Start / Stop Listening</span>
+                  <kbd class="keycap">⌥⇧L</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Ask from Last 20s Audio</span>
+                  <kbd class="keycap">⌥⇧V</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Clear Answer &amp; Reset Turn</span>
+                  <kbd class="keycap">⌥⇧C</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Scroll Answer Up</span>
+                  <kbd class="keycap">⌥⇧[</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Scroll Answer Down</span>
+                  <kbd class="keycap">⌥⇧]</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Snap HUD Anchor (Top-Center / Corners)</span>
+                  <kbd class="keycap">⌥⇧Space</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Nudge HUD Left</span>
+                  <kbd class="keycap">⌥⇧←</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Nudge HUD Right</span>
+                  <kbd class="keycap">⌥⇧→</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Nudge HUD Up</span>
+                  <kbd class="keycap">⌥⇧↑</kbd>
+                </div>
+                <div class="shortcut-row is-extra">
+                  <span class="shortcut-name">Nudge HUD Down</span>
+                  <kbd class="keycap">⌥⇧↓</kbd>
+                </div>
+              </div>
+
+              <button
+                class="disclosure-btn"
+                id="shortcuts-toggle"
+                type="button"
+                aria-expanded="false"
+                aria-controls="shortcut-list"
+              >
+                Show all 19 shortcuts
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img src="assets/logo.png" alt="" width="20" height="20" aria-hidden="true" />
+          <span>InterviewMate v0.0.3</span>
+        </div>
+        <div class="footer-meta">
+          <span>macOS 14+ Apple Silicon</span>
+          <a
+            href="https://github.com/InterViewMate-agy/InterviewMate/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub Releases</a
+          >
+          <a
+            href="https://github.com/InterViewMate-agy/InterviewMate/blob/main/CHANGELOG.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Changelog</a
+          >
+          <a
+            href="https://github.com/InterViewMate-agy/InterviewMate"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Source</a
+          >
+        </div>
+      </div>
+    </footer>
+
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,35 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+Package.pins
+Package.resolved
+
+# App bundle & build outputs
+build/
+dist/
+DerivedData/
+
+# macOS & IDE
+.DS_Store
+*.swp
+*.swo
+*~
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+
+# Secrets & local config
+.env
+.env.*
+*.secret
+*.key
+*.pem
+*.p12
+*.mobileprovision
+Secrets.swift
+secrets.json
+*.xcconfig.local
+
+# Local notes
+AGENTS.md

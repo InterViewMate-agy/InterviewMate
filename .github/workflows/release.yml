@@ -1,0 +1,142 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v0.0.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish macOS arm64 Installer (.pkg + .zip)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and verify Info.plist parity
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Error: invalid semantic release tag '${TAG}' (expected vX.Y.Z)." >&2
+            exit 1
+          fi
+          PLIST_VER="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+          EXPECTED_VER="${TAG#v}"
+          if [[ "${PLIST_VER}" != "${EXPECTED_VER}" ]]; then
+            echo "Error: Resources/Info.plist CFBundleShortVersionString ('${PLIST_VER}') does not match release tag '${TAG}' (expected '${EXPECTED_VER}')." >&2
+            exit 1
+          fi
+          echo "Verified Info.plist version '${PLIST_VER}' matches tag '${TAG}'."
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "pkg_asset=InterviewMate-${TAG}-macos-arm64.pkg" >> "${GITHUB_OUTPUT}"
+          echo "zip_asset=InterviewMate-${TAG}-macos-arm64.zip" >> "${GITHUB_OUTPUT}"
+
+      - name: Print macOS and Swift toolchain versions
+        run: |
+          sw_vers
+          swift --version
+          xcodebuild -version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build and sign release .app bundle
+        env:
+          CODESIGN_IDENTITY: "-"
+        run: |
+          ./Scripts/bundle_app.sh release
+          plutil -lint build/InterviewMate.app/Contents/Info.plist
+          codesign --verify --deep --strict build/InterviewMate.app
+
+      - name: Package macOS installer (.pkg), portable archive (.zip), and SHA-256 checksums
+        env:
+          PKG_ASSET: ${{ steps.meta.outputs.pkg_asset }}
+          ZIP_ASSET: ${{ steps.meta.outputs.zip_asset }}
+        run: |
+          mkdir -p dist
+          ./Scripts/package_pkg.sh --skip-build --output "dist/${PKG_ASSET}"
+          ditto -c -k --sequesterRsrc --keepParent build/InterviewMate.app "dist/${ZIP_ASSET}"
+          (
+            cd dist
+            shasum -a 256 "${PKG_ASSET}" "${ZIP_ASSET}" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: InterviewMate-${{ steps.meta.outputs.tag }}-macos-arm64
+          path: |
+            dist/${{ steps.meta.outputs.pkg_asset }}
+            dist/${{ steps.meta.outputs.zip_asset }}
+            dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PKG_ASSET: ${{ steps.meta.outputs.pkg_asset }}
+          ZIP_ASSET: ${{ steps.meta.outputs.zip_asset }}
+        run: |
+          NOTES_FILE="dist/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ## InterviewMate ${TAG} (macOS arm64)
+
+          Native macOS 14+ (Swift 6) ambient stealth interview copilot featuring 4-stage Ambient Presence under your webcam (\`236×36\` Dormant Capsule → \`560×104\` Whisper Ribbon → Expanded HUD → Auto-Recede), proactive \`gemini-4-live\` \`emit_ambient_whisper\` micro-whispers, Matte Obsidian & Frosted Glass stealth surfaces (\`cgSharingState == 0\`), zero-Accessibility hover-to-wake / ghost dimming, Dual-Mode separation (Maintenance Studio + Locked Interview Mode), Gemini 4+ models with user-configurable fallback chains, 5 Frontier ML-calibrated presets, 19 Carbon shortcuts (including \`⌥⇧W\`), 160 unit tests, and an 18-workflow real-app interactive E2E harness.
+
+          ### Install
+
+          #### Option 1 — macOS Installer (\`.pkg\`, Recommended)
+          Installs cleanly into \`/Applications/InterviewMate.app\`:
+          \`\`\`bash
+          sudo installer -pkg ${PKG_ASSET} -target /
+          sudo xattr -dr com.apple.quarantine /Applications/InterviewMate.app
+          open /Applications/InterviewMate.app
+          \`\`\`
+          *(Prefer the GUI installer? Run \`xattr -d com.apple.quarantine ${PKG_ASSET} && open ${PKG_ASSET}\` or approve via **System Settings → Privacy & Security → Open Anyway**.)*
+
+          #### Option 2 — Portable Archive (\`.zip\`)
+          \`\`\`bash
+          unzip ${ZIP_ASSET}
+          xattr -dr com.apple.quarantine InterviewMate.app
+          open InterviewMate.app
+          \`\`\`
+          *(Ad-hoc signed release: clearing the quarantine attribute once is required on first launch. Configure your Gemini 4+ API key, Ambient Presence surface, preset, fallback chain, and display routing in Maintenance Studio, enter Locked Interview Mode when ready, and toggle visibility anytime with \`⌥⇧H\`.)*
+
+          ### Requirements
+          - macOS 14.0+ (macOS 14.2+ recommended for zero-indicator CoreAudio Process Tap system audio)
+          - Apple Silicon (\`arm64\`)
+          - Google Gemini 4+ API key (Google AI Studio \`AIza…\` / \`AQ.…\` or Vertex AI Express)
+
+          See [\`CHANGELOG.md\`](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md) for full details.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${PKG_ASSET}" "dist/${ZIP_ASSET}" "dist/SHA256SUMS.txt" --clobber
+            gh release edit "${TAG}" --title "InterviewMate ${TAG}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" \
+              "dist/${PKG_ASSET}" \
+              "dist/${ZIP_ASSET}" \
+              "dist/SHA256SUMS.txt" \
+              --target "${GITHUB_SHA}" \
+              --title "InterviewMate ${TAG}" \
+              --notes-file "${NOTES_FILE}"
+          fi

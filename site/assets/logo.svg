@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="InterviewMate logo">
+  <defs>
+    <radialGradient id="im-bg" cx="50%" cy="46%" r="60%">
+      <stop offset="0%" stop-color="#161B26"/>
+      <stop offset="65%" stop-color="#0D1017"/>
+      <stop offset="100%" stop-color="#080A0F"/>
+    </radialGradient>
+    <linearGradient id="im-left-top" x1="14" y1="15" x2="32" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F7F9FD"/>
+      <stop offset="100%" stop-color="#C8D2E1"/>
+    </linearGradient>
+    <linearGradient id="im-left-outer" x1="14" y1="15" x2="22" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCE2EC"/>
+      <stop offset="100%" stop-color="#96A1B3"/>
+    </linearGradient>
+    <linearGradient id="im-left-inner" x1="23.5" y1="30.5" x2="14" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C1CAD7"/>
+      <stop offset="100%" stop-color="#7F8A9C"/>
+    </linearGradient>
+    <linearGradient id="im-center-left" x1="23.5" y1="30.5" x2="32" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E5EEF9"/>
+      <stop offset="100%" stop-color="#B0C9EE"/>
+    </linearGradient>
+    <linearGradient id="im-center-right" x1="32" y1="26" x2="40.5" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B8D4FF"/>
+      <stop offset="100%" stop-color="#7CA8F0"/>
+    </linearGradient>
+    <linearGradient id="im-right-top" x1="50" y1="15" x2="32" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CEE2FF"/>
+      <stop offset="100%" stop-color="#87B3F8"/>
+    </linearGradient>
+    <linearGradient id="im-right-outer" x1="50" y1="15" x2="42" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#98BEF9"/>
+      <stop offset="100%" stop-color="#5E8AD6"/>
+    </linearGradient>
+    <linearGradient id="im-right-inner" x1="40.5" y1="30.5" x2="50" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#82ADF2"/>
+      <stop offset="100%" stop-color="#4D75C0"/>
+    </linearGradient>
+    <linearGradient id="im-rim" x1="14" y1="15" x2="50" y2="49" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#D7E6FF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#9BC0FF" stop-opacity="0.65"/>
+    </linearGradient>
+    <radialGradient id="im-dot-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#48EC9B" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#35D485" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#35D485" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Continuous-feel macOS obsidian tile -->
+  <rect x="2" y="2" width="60" height="60" rx="14.5" fill="url(#im-bg)" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
+
+  <!-- Faceted Frosted-Glass Prism "M" -->
+  <g>
+    <polygon points="14,15 32,26 23.5,30.5" fill="url(#im-left-top)"/>
+    <polygon points="14,15 23.5,30.5 14,49" fill="url(#im-left-outer)"/>
+    <polygon points="23.5,30.5 23.5,43 14,49" fill="url(#im-left-inner)"/>
+    <polygon points="23.5,30.5 32,26 32,36" fill="url(#im-center-left)"/>
+    <polygon points="32,26 40.5,30.5 32,36" fill="url(#im-center-right)"/>
+    <polygon points="50,15 40.5,30.5 32,26" fill="url(#im-right-top)"/>
+    <polygon points="50,15 50,49 40.5,30.5" fill="url(#im-right-outer)"/>
+    <polygon points="40.5,30.5 50,49 40.5,43" fill="url(#im-right-inner)"/>
+    <!-- Crisp specular facet edge -->
+    <path d="M14 15 L32 26 L50 15 L50 49 L40.5 43 L40.5 30.5 L32 36 L23.5 30.5 L23.5 43 L14 49 Z" stroke="url(#im-rim)" stroke-width="0.75" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Stealth Emerald Indicator Dot -->
+  <circle cx="32" cy="43.5" r="5.5" fill="url(#im-dot-glow)"/>
+  <circle cx="32" cy="43.5" r="2.0" fill="#46EC9A"/>
+</svg>
