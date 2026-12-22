@@ -212,10 +212,11 @@ public final class StealthWindowGuard: StealthWindowGuarding {
                 auditedNonStatusWindows += 1
                 let hasTransient = window.collectionBehavior.contains(.transient)
                     && !window.collectionBehavior.contains(.stationary)
+                    && !window.collectionBehavior.contains(.managed)
                 if !hasTransient {
                     allTransientHidden = false
                     notes.append(
-                        "Window '\(window.title)' (\(windowClass), #\(snapshotID)) is not hidden from Mission Control (.transient missing or .stationary set)."
+                        "Window '\(window.title)' (\(windowClass), #\(snapshotID)) is not hidden from Mission Control (.transient missing or .stationary/.managed set)."
                     )
                 }
                 if window.hasShadow {
