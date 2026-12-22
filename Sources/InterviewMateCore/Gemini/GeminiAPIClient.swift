@@ -783,14 +783,28 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
 
     private func decodeAPIError(statusCode: Int, bodyData: Data, apiKey: String) -> GeminiClientError {
         let envelope = try? Self.makeDecoder().decode(APIErrorEnvelope.self, from: bodyData)
-        let apiStatus = envelope?.error?.status
-        let rawMessage = envelope?.error?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
-
         let fallbackBody = String(data: bodyData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.makeAPIError(
+            statusCode: statusCode,
+            apiStatus: envelope?.error?.status,
+            rawMessage: envelope?.error?.message,
+            fallbackBody: fallbackBody,
+            apiKey: apiKey
+        )
+    }
+
+    private static func makeAPIError(
+        statusCode: Int,
+        apiStatus: String?,
+        rawMessage: String?,
+        fallbackBody: String?,
+        apiKey: String
+    ) -> GeminiClientError {
+        let trimmedMessage = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawResolved: String
-        if let rawMessage, !rawMessage.isEmpty {
-            rawResolved = rawMessage
+        if let trimmedMessage, !trimmedMessage.isEmpty {
+            rawResolved = trimmedMessage
         } else if let fallbackBody, !fallbackBody.isEmpty {
             rawResolved = String(fallbackBody.prefix(500))
         } else {
@@ -805,6 +819,27 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
             return .rateLimited(message)
         default:
             return .httpError(statusCode: statusCode, status: apiStatus, message: message)
+        }
+    }
+
+    private static func statusCode(forAPIStatus status: String?) -> Int {
+        switch status?.uppercased() {
+        case "UNAUTHENTICATED":
+            return 401
+        case "PERMISSION_DENIED":
+            return 403
+        case "RESOURCE_EXHAUSTED":
+            return 429
+        case "INVALID_ARGUMENT", "FAILED_PRECONDITION":
+            return 400
+        case "NOT_FOUND":
+            return 404
+        case "UNAVAILABLE":
+            return 503
+        case "DEADLINE_EXCEEDED":
+            return 504
+        default:
+            return 500
         }
     }
 
@@ -882,6 +917,17 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
         } catch {
             throw GeminiClientError.decodingError(
                 SecretRedactor.redact("Invalid GenerateContent JSON: \(error.localizedDescription)", apiKey: apiKey)
+            )
+        }
+
+        if let apiError = apiResponse.error {
+            let resolvedCode = apiError.code ?? Self.statusCode(forAPIStatus: apiError.status)
+            throw Self.makeAPIError(
+                statusCode: resolvedCode,
+                apiStatus: apiError.status,
+                rawMessage: apiError.message,
+                fallbackBody: nil,
+                apiKey: apiKey
             )
         }
 
@@ -1056,6 +1102,7 @@ private struct GenerateContentAPIResponse: Decodable {
     let candidates: [ResponseCandidate]?
     let usageMetadata: ResponseUsageMetadata?
     let modelVersion: String?
+    let error: APIErrorBody?
 }
 
 private struct ResponseCandidate: Decodable {
