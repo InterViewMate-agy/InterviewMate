@@ -99,7 +99,7 @@ jobs:
           cat > "${NOTES_FILE}" <<EOF
           ## InterviewMate ${TAG} (macOS arm64)
 
-          Native macOS 14+ (Swift 6) ambient stealth interview copilot featuring 4-stage Ambient Presence under your webcam (\`236×36\` Dormant Capsule → \`560×104\` Whisper Ribbon → Expanded HUD → Auto-Recede), proactive \`gemini-4-live\` \`emit_ambient_whisper\` micro-whispers, Matte Obsidian & Frosted Glass stealth surfaces (\`cgSharingState == 0\`), zero-Accessibility hover-to-wake / ghost dimming, Dual-Mode separation (Maintenance Studio + Locked Interview Mode), Gemini 4+ models with user-configurable fallback chains, 5 Frontier ML-calibrated presets, 19 Carbon shortcuts (including \`⌥⇧W\`), 160 unit tests, and an 18-workflow real-app interactive E2E harness.
+          Native macOS 14+ (Swift 6) ambient stealth interview copilot featuring 4-stage Ambient Presence under your webcam (\`236×36\` Dormant Capsule → \`560×104\` Whisper Ribbon → Expanded HUD → Auto-Recede), proactive \`gemini-4-live\` \`emit_ambient_whisper\` micro-whispers, Matte Obsidian & Frosted Glass stealth surfaces (\`cgSharingState == 0\`), zero-Accessibility hover-to-wake / ghost dimming, Dual-Mode separation (Maintenance Studio + Locked Interview Mode), Gemini 4+ models with user-configurable fallback chains, 6 Frontier ML & Quant-calibrated presets (including Quant / Trading), 19 Carbon shortcuts (including \`⌥⇧W\`), 163 unit tests, and an 18-workflow real-app interactive E2E harness.
 
           ### Install
 

@@ -2,9 +2,9 @@
 
 All notable changes to InterviewMate are documented in this file.
 
-## [v0.0.3] — 2026-12-20
+## [v0.0.3] — 2026-12-21
 
-Ambient Presence & Frontier ML Preambles release (`InterviewMate-v0.0.3-macos-arm64.pkg` + `.zip`), transforming Locked Interview Mode into a calm, webcam-aligned, progressive stealth surface.
+Ambient Presence, Frontier ML & Quant Preambles release (`InterviewMate-v0.0.3-macos-arm64.pkg` + `.zip`), transforming Locked Interview Mode into a calm, webcam-aligned, progressive stealth surface.
 
 ### 4-Stage Ambient Presence & Top-Center Camera-Axis Morphing
 - **Single-Panel Progressive Morphing**: Smoothly transitions strictly inside the single hardened `StealthPanel` (`windowCount == 1`, `cgSharingState == 0`, zero child windows) across **Dormant Capsule (`236×36pt`)** → **Ambient Whisper Ribbon (`560×104pt`)** → **Expanded Answer Stage (`780×560pt` / `1040×620pt` Wide Diff)** → **Auto-Recede**, keeping `midX` and `maxY` pinned `8pt` below the MacBook notch / webcam (`StealthAnchorPreset.topCenter`) while respecting macOS Reduce Motion (`⌥⇧H` panic-hide stays instantaneous `0ms`).
@@ -21,10 +21,10 @@ Ambient Presence & Frontier ML Preambles release (`InterviewMate-v0.0.3-macos-ar
 - **Surface Material (`AmbientSurfaceStyle`)**: Keep **Matte Obsidian** *(default)* or toggle **Frosted Glass** (`NSVisualEffectView` `.hudWindow` hosted inside `StealthPanel`, verified `cgSharingState == 0`, `.transient`, `hasShadow == false`).
 - **Maintenance Studio Ambient Settings**: Configure Presence Style, Surface Material, Proactive Whispers & cooldown, Ghost Dimming, Auto-Recede, Auto-Expand on Code/Diff, and Top-Center camera anchoring before locking into Interview Mode.
 
-### Frontier ML Preambles, macOS Installer (`.pkg`) & Strict E2E Verification
-- **Frontier ML Interview Preambles**: Calibrated all 5 presets, Tier-1 Observer, and 5-layer ML Debug Triage against OpenAI, Google DeepMind, Anthropic, Meta (FAIR/GenAI/MLE), and Apple (AIML) interview loops (from-scratch ML primitives, progressive systems builds, VRAM/KV-cache & on-device PCC math, confounder isolation & iso-FLOP experimental design, and first-principles math/ML theory quizzes).
+### Frontier ML & Quant Preambles, macOS Installer (`.pkg`) & Strict E2E Verification
+- **Frontier ML & Quant Interview Preambles (6 Presets)**: Calibrated all 6 presets, Tier-1 Observer, and 5-layer ML Debug Triage against OpenAI, Google DeepMind, Anthropic, Meta (FAIR/GenAI/MLE), Apple (AIML), and top quantitative trading/research loops (Jane Street, Citadel, Optiver, SIG, Two Sigma, D.E. Shaw, HRT, Jump). Added the dedicated **Quant / Trading (`.quant`)** preset (`Prep + Live Only` memory boundary, `gemini-4-carbon` primary + screen routing, probability/EV/Markov/martingales/Itô SDEs, `n=1,2` sanity checks, market making/adverse selection/Kelly sizing, econometrics/backtest hygiene, and low-latency C++/Python Monte Carlo coding).
 - **macOS Distribution Installer (`.pkg`)**: Added `Scripts/package_pkg.sh` building a non-relocatable `arm64` macOS 14.0+ distribution `.pkg` installing cleanly into `/Applications/InterviewMate.app`, published alongside `.zip` and `SHA256SUMS.txt` via `.github/workflows/release.yml`.
-- **Strict Real-App Interactive E2E & Unit Suite**: Added `--e2e-interactive-check` exercising **18 real-app interactive end-to-end workflows** (all **19/19** Carbon global hotkeys, **160/160** unit tests across Core 69 + Platform 56 + App 35) across mounted AppKit windows, real PDF/Markdown document import, Interview Mode locking, Ambient 4-stage morphing, hover-to-wake, whisper cooldown/recall, LeetCode zero-CV isolation, Hold-to-Exit Guard, and Frosted Glass WindowServer stealth verification.
+- **Strict Real-App Interactive E2E & Unit Suite**: Added `--e2e-interactive-check` exercising **18 real-app interactive end-to-end workflows** (all **19/19** Carbon global hotkeys, **163/163** unit tests across Core 72 + Platform 56 + App 35) across mounted AppKit windows, real PDF/Markdown document import, Interview Mode locking, Ambient 4-stage morphing, hover-to-wake, whisper cooldown/recall, LeetCode & Quant zero-CV isolation, Hold-to-Exit Guard, and Frosted Glass WindowServer stealth verification.
 
 ## [v0.0.2] — 2026-12-13
 
