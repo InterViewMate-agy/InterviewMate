@@ -333,7 +333,16 @@ public enum LiveWireCodec: Sendable {
                     let rawQuestion = args["question"]?.stringValue ?? ""
                     let summaryContext = args["summary_context"]?.stringValue ?? ""
                     let question = rawQuestion.isEmpty ? summaryContext : rawQuestion
-                    guard !question.isEmpty else { continue }
+                    guard !question.isEmpty else {
+                        autoAcknowledgements.append(
+                            LiveToolAutoAcknowledgement(
+                                callID: callID,
+                                functionName: delegateToolName,
+                                result: "ignored_empty_question"
+                            )
+                        )
+                        continue
+                    }
 
                     let interviewMode = parseInterviewMode(args["interview_mode"]?.stringValue ?? "")
                     let needsScreen = args["needs_screen_snapshot"]?.boolValue ?? false
@@ -400,6 +409,13 @@ public enum LiveWireCodec: Sendable {
 
                 default:
                     events.append(.observerNote("Unhandled Live tool call: \(call.name)"))
+                    autoAcknowledgements.append(
+                        LiveToolAutoAcknowledgement(
+                            callID: callID,
+                            functionName: call.name,
+                            result: "unsupported_tool"
+                        )
+                    )
                 }
             }
         }

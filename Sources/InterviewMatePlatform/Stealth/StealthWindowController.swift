@@ -363,9 +363,12 @@ public final class StealthWindowController: StealthWindowControlling {
 
         if let visible = activeVisibleFrame() {
             let targetMin = Self.clampedMinSize(Self.baseMinSize(for: layoutPreset), in: visible)
+            // Mid-morph, `panel.frame` is an interpolated intermediate size; snap using the
+            // in-flight target size so the layout preset's final dimensions are preserved.
+            let referenceSize = pendingFrameTarget?.frame.size ?? panel.frame.size
             let snapped = Self.anchoredFrame(
                 for: preset,
-                size: panel.frame.size,
+                size: referenceSize,
                 in: visible,
                 margin: Self.defaultScreenMargin
             )
@@ -875,11 +878,13 @@ public final class StealthWindowController: StealthWindowControlling {
         )
     }
 
-    private func handleScreenParametersChanged() {
+    internal func handleScreenParametersChanged() {
         guard panel.isVisible else { return }
         frameAnimationGeneration &+= 1
         animationTaskBox.replaceFrameTask(nil)
-        pendingFrameTarget = nil
+        // Snap any interrupted morph to its target frame + minSize before re-clamping so the
+        // panel never freezes at an interpolated mid-morph size with a relaxed minSize.
+        settlePendingFrameTargetIfNeeded(display: true)
         ensureFrameVisibleOnAnyScreen()
         if let visible = activeVisibleFrame() {
             panel.minSize = Self.clampedMinSize(Self.baseMinSize(for: layoutPreset), in: visible)

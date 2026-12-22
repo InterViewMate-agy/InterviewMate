@@ -65,6 +65,7 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
 
     private let interviewerRingBuffer: PCMResamplerRingBuffer
     private let candidateRingBuffer: PCMResamplerRingBuffer
+    private let microphoneAuthorizationProvider: @Sendable () async -> Bool
     private let stateLock = OSAllocatedUnfairLock(initialState: SessionState())
 
     // HAL IOProc callback queue (copy-only, zero lock contention with resampling/yielding).
@@ -76,7 +77,17 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
     private let systemPipeline = SerialResamplePipeline()
     private let micPipeline = SerialResamplePipeline()
 
-    public init(ringBufferDurationSeconds: Double = 20.0) {
+    public convenience init(ringBufferDurationSeconds: Double = 20.0) {
+        self.init(
+            ringBufferDurationSeconds: ringBufferDurationSeconds,
+            microphoneAuthorizationProvider: Self.defaultMicrophoneAuthorization
+        )
+    }
+
+    internal init(
+        ringBufferDurationSeconds: Double = 20.0,
+        microphoneAuthorizationProvider: @escaping @Sendable () async -> Bool
+    ) {
         self.interviewerRingBuffer = PCMResamplerRingBuffer(
             sampleRate: PCMResamplerRingBuffer.targetSampleRate,
             maxDurationSeconds: ringBufferDurationSeconds
@@ -85,6 +96,7 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
             sampleRate: PCMResamplerRingBuffer.targetSampleRate,
             maxDurationSeconds: ringBufferDurationSeconds
         )
+        self.microphoneAuthorizationProvider = microphoneAuthorizationProvider
     }
 
     deinit {
@@ -99,18 +111,30 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
             bufferingPolicy: .bufferingNewest(64)
         )
 
-        // Reserve a fresh sessionID BEFORE any `await` so concurrent stop()/start() races
-        // cannot orphan newly allocated CoreAudio/SCStream/AVAudioEngine handles.
-        let expectedSessionID: UInt64 = stateLock.withLock { state in
+        // Reserve a fresh sessionID and atomically displace any prior session inside the same lock
+        // so concurrent `start()` calls never leak handles or leave continuations unfinished.
+        let (expectedSessionID, displaced): (UInt64, TeardownSnapshot) = stateLock.withLock { state in
+            let old = Self.extractTeardownSnapshot(&state, incrementSessionID: false)
             state.sessionID &+= 1
             state.mode = mode
             state.continuation = streamContinuation
             state.isRunning = true
-            return state.sessionID
+            return (state.sessionID, old)
         }
 
         streamContinuation.onTermination = { [weak self] _ in
             self?.teardownSynchronously(matchingSessionID: expectedSessionID, detachFallbackStop: true)
+        }
+
+        if displaced.didTeardown {
+            Self.releaseResources(displaced, detachFallbackStop: false)
+            if let fallbackStream = displaced.fallbackStream {
+                try? await fallbackStream.stopCapture()
+                guard isSessionActive(expectedSessionID) else {
+                    streamContinuation.finish()
+                    return stream
+                }
+            }
         }
 
         interviewerRingBuffer.clear()
@@ -129,6 +153,7 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
             if needsMic {
                 let granted = await ensureMicrophoneAuthorization()
                 guard isSessionActive(expectedSessionID) else {
+                    streamContinuation.finish()
                     return stream
                 }
                 guard granted else {
@@ -139,14 +164,20 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
             if needsSystem {
                 try await startSystemAudioCapture(expectedSessionID: expectedSessionID)
                 guard isSessionActive(expectedSessionID) else {
+                    streamContinuation.finish()
                     return stream
                 }
             }
 
             if needsMic {
                 try startMicrophoneCapture(expectedSessionID: expectedSessionID)
+                guard isSessionActive(expectedSessionID) else {
+                    streamContinuation.finish()
+                    return stream
+                }
             }
         } catch {
+            streamContinuation.finish()
             await stopIfSessionMatches(expectedSessionID)
             throw error
         }
@@ -427,6 +458,10 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
     // MARK: - Microphone Capture (AVAudioEngine — macOS 14+ Standard Tap)
 
     private func ensureMicrophoneAuthorization() async -> Bool {
+        await microphoneAuthorizationProvider()
+    }
+
+    private static func defaultMicrophoneAuthorization() async -> Bool {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             return true
@@ -462,6 +497,16 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
             }
         }
 
+        // Prepare & start BEFORE publishing `state.micEngine` so a concurrent `stop()` can never
+        // tear down an unstarted engine only for this call to start it afterwards as an orphan.
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            throw PlatformError.audioCaptureFailed("AVAudioEngine failed to start microphone capture: \(error.localizedDescription)")
+        }
+
         let engineBox = Box(value: engine)
         let attached: Bool = stateLock.withLock { state in
             guard state.isRunning && state.sessionID == expectedSessionID else {
@@ -474,21 +519,8 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
 
         guard attached else {
             inputNode.removeTap(onBus: 0)
+            engine.stop()
             return
-        }
-
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            stateLock.withLock { state in
-                if state.sessionID == expectedSessionID {
-                    state.micEngine = nil
-                    state.micTapInstalled = false
-                }
-            }
-            throw PlatformError.audioCaptureFailed("AVAudioEngine failed to start microphone capture: \(error.localizedDescription)")
         }
     }
 
@@ -551,43 +583,56 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
                     continuation: nil
                 )
             }
-
-            if matchingSessionID == nil {
-                state.sessionID &+= 1
-            }
-
-            let hasResources = state.isRunning
-                || state.tapID != kAudioObjectUnknown
-                || state.aggregateDeviceID != kAudioObjectUnknown
-                || state.ioProcID != nil
-                || state.fallbackStream != nil
-                || state.micEngine != nil
-                || state.continuation != nil
-
-            let snap = TeardownSnapshot(
-                didTeardown: hasResources,
-                tapID: state.tapID,
-                aggregateDeviceID: state.aggregateDeviceID,
-                ioProcID: state.ioProcID,
-                fallbackStream: state.fallbackStream,
-                micEngine: state.micEngine,
-                micTapInstalled: state.micTapInstalled,
-                continuation: state.continuation
-            )
-            state.isRunning = false
-            state.tapID = kAudioObjectUnknown
-            state.aggregateDeviceID = kAudioObjectUnknown
-            state.ioProcID = nil
-            state.fallbackStream = nil
-            state.fallbackOutput = nil
-            state.micEngine = nil
-            state.micTapInstalled = false
-            state.continuation = nil
-            return snap
+            return Self.extractTeardownSnapshot(&state, incrementSessionID: matchingSessionID == nil)
         }
 
         guard snapshot.didTeardown else { return snapshot }
+        Self.releaseResources(snapshot, detachFallbackStop: detachFallbackStop)
+        return snapshot
+    }
 
+    private static func extractTeardownSnapshot(
+        _ state: inout SessionState,
+        incrementSessionID: Bool
+    ) -> TeardownSnapshot {
+        if incrementSessionID {
+            state.sessionID &+= 1
+        }
+
+        let hasResources = state.isRunning
+            || state.tapID != kAudioObjectUnknown
+            || state.aggregateDeviceID != kAudioObjectUnknown
+            || state.ioProcID != nil
+            || state.fallbackStream != nil
+            || state.micEngine != nil
+            || state.continuation != nil
+
+        let snap = TeardownSnapshot(
+            didTeardown: hasResources,
+            tapID: state.tapID,
+            aggregateDeviceID: state.aggregateDeviceID,
+            ioProcID: state.ioProcID,
+            fallbackStream: state.fallbackStream,
+            micEngine: state.micEngine,
+            micTapInstalled: state.micTapInstalled,
+            continuation: state.continuation
+        )
+        state.isRunning = false
+        state.tapID = kAudioObjectUnknown
+        state.aggregateDeviceID = kAudioObjectUnknown
+        state.ioProcID = nil
+        state.fallbackStream = nil
+        state.fallbackOutput = nil
+        state.micEngine = nil
+        state.micTapInstalled = false
+        state.continuation = nil
+        return snap
+    }
+
+    private static func releaseResources(
+        _ snapshot: TeardownSnapshot,
+        detachFallbackStop: Bool
+    ) {
         if let engine = snapshot.micEngine {
             if snapshot.micTapInstalled {
                 engine.inputNode.removeTap(onBus: 0)
@@ -615,7 +660,6 @@ public final class CoreAudioAndMicStreamService: RawAudioStreamServiceProtocol, 
         }
 
         snapshot.continuation?.finish()
-        return snapshot
     }
 
     // MARK: - CoreAudio & Buffer Helpers

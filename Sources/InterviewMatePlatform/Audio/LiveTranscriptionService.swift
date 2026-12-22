@@ -305,6 +305,11 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
             }
 
             if let error {
+                let isCurrentGeneration = lock.withLock {
+                    $0.isActive && $0.generation == generation
+                }
+                guard isCurrentGeneration else { return }
+
                 if Self.isFatalSpeechError(error, recognizer: recognizer) {
                     stop()
                     return
@@ -366,6 +371,7 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
 
     private struct ServiceState {
         var sessionID: UInt64 = 0
+        var isStarting: Bool = false
         var continuation: AsyncStream<TranscriptUpdate>.Continuation?
         var pipelines: [TranscriptSpeaker: SpeakerPipeline] = [:]
         var pumpTask: Task<Void, Never>?
@@ -396,11 +402,32 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
     ) async throws -> AsyncStream<TranscriptUpdate> {
         await stop()
 
-        // Reserve sessionID BEFORE any `await` so concurrent stop()/start() races cleanly
-        // invalidate stale in-flight setup without leaking pipelines or tasks.
-        let sessionID: UInt64 = stateLock.withLock { state in
-            state.sessionID &+= 1
-            return state.sessionID
+        // Reserve sessionID BEFORE any `await` and atomically supersede any prior resources
+        // so concurrent `start()`/`stop()` calls cannot leak pipelines or kill a newer session.
+        let (sessionID, displaced) = stateLock.withLock { state -> (
+            UInt64,
+            (
+                didTeardown: Bool,
+                continuation: AsyncStream<TranscriptUpdate>.Continuation?,
+                pipelines: [SpeakerPipeline],
+                pumpTask: Task<Void, Never>?,
+                rotationTask: Task<Void, Never>?
+            )
+        ) in
+            let snap = Self.extractTeardownSnapshot(&state, incrementSessionID: true)
+            state.isStarting = true
+            return (state.sessionID, snap)
+        }
+        if displaced.didTeardown {
+            displaced.rotationTask?.cancel()
+            displaced.pumpTask?.cancel()
+            for pipeline in displaced.pipelines {
+                pipeline.stop()
+            }
+            displaced.continuation?.finish()
+            if isSessionCurrent(sessionID) {
+                await audioStreamService.stop()
+            }
         }
 
         let (outputStream, streamContinuation) = AsyncStream.makeStream(
@@ -414,6 +441,7 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
             return outputStream
         }
         guard authorized else {
+            clearStartingFlag(forSessionID: sessionID)
             streamContinuation.finish()
             throw PlatformError.speechRecognitionPermissionDenied
         }
@@ -422,11 +450,19 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
         guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(),
               recognizer.isAvailable
         else {
+            clearStartingFlag(forSessionID: sessionID)
             streamContinuation.finish()
             throw PlatformError.speechRecognizerUnavailable(localeIdentifier)
         }
 
-        let audioStream = try await audioStreamService.start(mode: mode)
+        let audioStream: AsyncStream<RawAudioChunk>
+        do {
+            audioStream = try await audioStreamService.start(mode: mode)
+        } catch {
+            clearStartingFlag(forSessionID: sessionID)
+            streamContinuation.finish()
+            throw error
+        }
         guard isSessionCurrent(sessionID) else {
             streamContinuation.finish()
             // Only stop audioStreamService if no newer session superseded us while awaiting.
@@ -510,6 +546,7 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
             guard state.sessionID == sessionID else {
                 return false
             }
+            state.isStarting = false
             state.continuation = streamContinuation
             state.pipelines = capturedPipelines
             state.pumpTask = pumpTask
@@ -539,9 +576,17 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
         stateLock.withLock { $0.sessionID == expectedSessionID }
     }
 
+    private func clearStartingFlag(forSessionID sessionID: UInt64) {
+        stateLock.withLock { state in
+            if state.sessionID == sessionID {
+                state.isStarting = false
+            }
+        }
+    }
+
     private func stopAudioIfStillUnowned(priorSessionID: UInt64) async {
         let hasNewerActiveSession = stateLock.withLock { state in
-            state.sessionID != priorSessionID && (state.continuation != nil || !state.pipelines.isEmpty)
+            state.sessionID != priorSessionID && (state.isStarting || state.continuation != nil || !state.pipelines.isEmpty)
         }
         if !hasNewerActiveSession {
             await audioStreamService.stop()
@@ -573,31 +618,7 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
             if let matchingSessionID, state.sessionID != matchingSessionID {
                 return (false, nil, [], nil, nil)
             }
-            // Always bump sessionID on unconditional stop so any in-flight `start()` awaits invalidate.
-            if matchingSessionID == nil {
-                state.sessionID &+= 1
-            }
-
-            let hasResources = state.continuation != nil
-                || !state.pipelines.isEmpty
-                || state.pumpTask != nil
-                || state.rotationTask != nil
-            guard hasResources else {
-                return (false, nil, [], nil, nil)
-            }
-
-            let snap = (
-                true,
-                state.continuation,
-                Array(state.pipelines.values),
-                state.pumpTask,
-                state.rotationTask
-            )
-            state.continuation = nil
-            state.pipelines = [:]
-            state.pumpTask = nil
-            state.rotationTask = nil
-            return snap
+            return Self.extractTeardownSnapshot(&state, incrementSessionID: matchingSessionID == nil)
         }
 
         guard snapshot.didTeardown else { return false }
@@ -611,6 +632,44 @@ public final class LiveTranscriptionService: LiveTranscriptionServiceProtocol, @
             snapshot.continuation?.finish()
         }
         return true
+    }
+
+    private static func extractTeardownSnapshot(
+        _ state: inout ServiceState,
+        incrementSessionID: Bool
+    ) -> (
+        didTeardown: Bool,
+        continuation: AsyncStream<TranscriptUpdate>.Continuation?,
+        pipelines: [SpeakerPipeline],
+        pumpTask: Task<Void, Never>?,
+        rotationTask: Task<Void, Never>?
+    ) {
+        // Always bump sessionID and clear starting state on unconditional teardown so any in-flight `start()` invalidates.
+        if incrementSessionID {
+            state.sessionID &+= 1
+        }
+        state.isStarting = false
+
+        let hasResources = state.continuation != nil
+            || !state.pipelines.isEmpty
+            || state.pumpTask != nil
+            || state.rotationTask != nil
+        guard hasResources else {
+            return (false, nil, [], nil, nil)
+        }
+
+        let snap = (
+            true,
+            state.continuation,
+            Array(state.pipelines.values),
+            state.pumpTask,
+            state.rotationTask
+        )
+        state.continuation = nil
+        state.pipelines = [:]
+        state.pumpTask = nil
+        state.rotationTask = nil
+        return snap
     }
 
     public func recentAudioWAV(seconds: Double) async -> Data? {

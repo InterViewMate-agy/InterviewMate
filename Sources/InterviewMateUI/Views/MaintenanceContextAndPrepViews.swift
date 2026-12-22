@@ -600,20 +600,16 @@ struct MaintenancePrepReviewTab: View {
         let existingRole = viewModel.activeSession?.roleTitle ?? ""
         let existingJD = viewModel.activeSession?.jobDescription ?? ""
         let existingNotes = viewModel.activeSession?.prepBrief?.customPrepNotes ?? ""
-        var dirty = false
         if trimmedCompany != existingCompany || trimmedRole != existingRole || jdDraft != existingJD {
-            viewModel.ensureActiveSessionExists()
-            viewModel.activeSession?.companyName = trimmedCompany
-            viewModel.activeSession?.roleTitle = trimmedRole
-            viewModel.activeSession?.jobDescription = jdDraft
-            dirty = true
+            viewModel.updateActiveSessionMetadata(
+                company: trimmedCompany,
+                role: trimmedRole,
+                jobDescription: jdDraft,
+                debounced: false
+            )
         }
         if prepNotesDraft != existingNotes && (viewModel.activeSession?.prepBrief != nil || !prepNotesDraft.isEmpty) {
             viewModel.updatePrepNotes(prepNotesDraft)
-            dirty = false // updatePrepNotes already scheduled save
-        }
-        if dirty {
-            viewModel.saveActiveSession(debounced: false)
         }
     }
 
@@ -669,9 +665,7 @@ struct MaintenancePrepReviewTab: View {
                         let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard trimmed != (viewModel.activeSession?.companyName ?? "") else { return }
                         if viewModel.activeSession == nil && trimmed.isEmpty { return }
-                        viewModel.ensureActiveSessionExists()
-                        viewModel.activeSession?.companyName = trimmed
-                        viewModel.saveActiveSession(debounced: true)
+                        viewModel.updateActiveSessionMetadata(company: trimmed, debounced: true)
                     }
                 InlineTextFieldBox(placeholder: "Role (e.g. Staff Systems Engineer)", text: $roleDraft, isPreviewMode: viewModel.isPreviewMode, onSubmit: applySessionMetadataEdits)
                     .onChange(of: roleDraft) { _, next in
@@ -679,9 +673,7 @@ struct MaintenancePrepReviewTab: View {
                         let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard trimmed != (viewModel.activeSession?.roleTitle ?? "") else { return }
                         if viewModel.activeSession == nil && trimmed.isEmpty { return }
-                        viewModel.ensureActiveSessionExists()
-                        viewModel.activeSession?.roleTitle = trimmed
-                        viewModel.saveActiveSession(debounced: true)
+                        viewModel.updateActiveSessionMetadata(role: trimmed, debounced: true)
                     }
                 QuietChipButton(label: "Save Meta", action: applySessionMetadataEdits)
             }
@@ -691,9 +683,7 @@ struct MaintenancePrepReviewTab: View {
                 selection: viewModel.activeSession?.roundMode ?? viewModel.settings.context.interviewMode,
                 title: { $0.displayName }
             ) { mode in
-                viewModel.ensureActiveSessionExists()
-                viewModel.activeSession?.roundMode = mode
-                viewModel.saveActiveSession(debounced: false)
+                viewModel.setActiveSessionRoundMode(mode)
             }
 
             InlineTextEditorBox(
@@ -706,9 +696,7 @@ struct MaintenancePrepReviewTab: View {
                 guard !isSyncingDrafts, !viewModel.isPreviewMode, viewModel.operatingMode == .maintenance else { return }
                 guard next != (viewModel.activeSession?.jobDescription ?? "") else { return }
                 if viewModel.activeSession == nil && next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
-                viewModel.ensureActiveSessionExists()
-                viewModel.activeSession?.jobDescription = next
-                viewModel.saveActiveSession(debounced: true)
+                viewModel.updateActiveSessionMetadata(jobDescription: next, debounced: true)
             }
 
             // Prep Topics
@@ -783,11 +771,12 @@ struct MaintenancePrepReviewTab: View {
     }
 
     private func applySessionMetadataEdits() {
-        viewModel.ensureActiveSessionExists()
-        viewModel.activeSession?.companyName = companyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        viewModel.activeSession?.roleTitle = roleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        viewModel.activeSession?.jobDescription = jdDraft
-        viewModel.saveActiveSession(debounced: false)
+        viewModel.updateActiveSessionMetadata(
+            company: companyDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            role: roleDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            jobDescription: jdDraft,
+            debounced: false
+        )
     }
 
     private var reviewSection: some View {

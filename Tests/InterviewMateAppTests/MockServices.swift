@@ -311,6 +311,9 @@ final class MockMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         var activeID: UUID?
         var shouldThrowOnSaveGlobalMemory: Bool = false
         var listSessionsCallCount: Int = 0
+        var saveSessionDelaySeconds: TimeInterval = 0
+        var onEnterSaveSession: (@Sendable () -> Void)?
+        var onExitSaveSession: (@Sendable () -> Void)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -321,6 +324,18 @@ final class MockMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     var listSessionsCallCount: Int { state.withLock { $0.listSessionsCallCount } }
+
+    func setSaveSessionTiming(
+        delaySeconds: TimeInterval,
+        onEnter: (@Sendable () -> Void)? = nil,
+        onExit: (@Sendable () -> Void)? = nil
+    ) {
+        state.withLock { s in
+            s.saveSessionDelaySeconds = delaySeconds
+            s.onEnterSaveSession = onEnter
+            s.onExitSaveSession = onExit
+        }
+    }
 
     func loadGlobalMemory() throws -> GlobalMemory {
         state.withLock { $0.globalMemory }
@@ -349,7 +364,15 @@ final class MockMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     }
 
     func saveSession(_ session: InterviewSessionMemory) throws {
+        let (delay, onEnter, onExit) = state.withLock { s in
+            (s.saveSessionDelaySeconds, s.onEnterSaveSession, s.onExitSaveSession)
+        }
+        onEnter?()
+        if delay > 0 {
+            Thread.sleep(forTimeInterval: delay)
+        }
         state.withLock { $0.sessions[session.id] = session }
+        onExit?()
     }
 
     func deleteSession(id: UUID) throws {
@@ -384,8 +407,10 @@ final class MockMemoryOrchestrator: MemoryOrchestratorProtocol, @unchecked Senda
         var lastBackend: APIBackend?
         var prepBriefGate: AsyncGate?
         var promotionGate: AsyncGate?
+        var cvExtractionGate: AsyncGate?
         var prepBriefResult: PrepBrief?
         var promotionResults: [MemoryPromotionCandidate] = []
+        var cvExtractionResults: [MemoryPromotionCandidate] = []
         var documentExtractionResults: [MemoryPromotionCandidate] = []
         var liveDeltaResult: LocalMemoryDelta = LocalMemoryDelta()
     }
@@ -416,6 +441,13 @@ final class MockMemoryOrchestrator: MemoryOrchestratorProtocol, @unchecked Senda
         state.withLock { s in
             s.promotionGate = gate
             s.promotionResults = results
+        }
+    }
+
+    func setCVExtraction(gate: AsyncGate?, results: [MemoryPromotionCandidate]) {
+        state.withLock { s in
+            s.cvExtractionGate = gate
+            s.cvExtractionResults = results
         }
     }
 
@@ -473,8 +505,14 @@ final class MockMemoryOrchestrator: MemoryOrchestratorProtocol, @unchecked Senda
         backend: APIBackend,
         apiKey: String
     ) async throws -> [MemoryPromotionCandidate] {
-        state.withLock { $0.lastBackend = backend }
-        return []
+        let (gate, results) = state.withLock { s -> (AsyncGate?, [MemoryPromotionCandidate]) in
+            s.lastBackend = backend
+            return (s.cvExtractionGate, s.cvExtractionResults)
+        }
+        if let gate {
+            await gate.wait()
+        }
+        return results
     }
 
     func extractLiveMemoryDelta(
@@ -577,30 +615,37 @@ final class MockMemoryOrchestrator: MemoryOrchestratorProtocol, @unchecked Senda
 final class MockStealthWindowGuard: StealthWindowGuarding {
     var started = false
     var enforceCount = 0
+    var nextAuditCompliant = true
+    var auditGate: AsyncGate?
 
     func start() { started = true }
     func stop() { started = false }
     func enforceAllWindows() { enforceCount += 1 }
 
     func runSelfAudit(includeVisualCaptureTest: Bool) async -> StealthAuditReport {
-        StealthAuditReport(
-            activationPolicyIsAccessory: true,
+        if let gate = auditGate {
+            auditGate = nil
+            await gate.wait()
+        }
+        let compliant = nextAuditCompliant
+        return StealthAuditReport(
+            activationPolicyIsAccessory: compliant,
             lsUIElementEnabled: true,
             windows: [
                 WindowStealthSnapshot(
                     id: 101,
                     title: "",
-                    windowClass: "StealthPanel",
-                    nsSharingTypeRaw: 0,
-                    cgSharingState: 0,
+                    windowClass: compliant ? "StealthPanel" : "MaintenanceWindow",
+                    nsSharingTypeRaw: compliant ? 0 : 1,
+                    cgSharingState: compliant ? 0 : 1,
                     layer: 3,
                     isOnScreen: true,
-                    isStealthCompliant: true
+                    isStealthCompliant: compliant
                 ),
             ],
-            allWindowsCompliant: true,
-            visualCapturePassed: includeVisualCaptureTest ? true : nil,
-            notes: ["Mock stealth compliant"]
+            allWindowsCompliant: compliant,
+            visualCapturePassed: includeVisualCaptureTest ? compliant : nil,
+            notes: [compliant ? "Mock stealth compliant" : "Mock maintenance visible"]
         )
     }
 }
@@ -744,6 +789,7 @@ final class MockScreenCaptureService: ScreenCaptureServiceProtocol, @unchecked S
         var dualShotCalls: Int = 0
         var gatedMaxWidth: Int?
         var captureGate: AsyncGate?
+        var dualShotGate: AsyncGate?
         var nextSingleShotBytes: Data = TestMediaFixture.tinyJPEG
         var captureTargetModes: [ScreenCaptureTargetMode] = []
     }
@@ -763,6 +809,10 @@ final class MockScreenCaptureService: ScreenCaptureServiceProtocol, @unchecked S
             s.captureGate = gate
             s.gatedMaxWidth = maxWidth
         }
+    }
+
+    func setDualShotGate(_ gate: AsyncGate?) {
+        state.withLock { $0.dualShotGate = gate }
     }
 
     func setNextSingleShotBytes(_ data: Data) {
@@ -793,7 +843,15 @@ final class MockScreenCaptureService: ScreenCaptureServiceProtocol, @unchecked S
         reasonerMaxWidth: Int,
         reasonerQuality: Double
     ) async throws -> (observerJPEG: Data, reasonerJPEG: Data) {
-        state.withLock { $0.dualShotCalls += 1 }
+        let gate = state.withLock { s -> AsyncGate? in
+            s.dualShotCalls += 1
+            let g = s.dualShotGate
+            s.dualShotGate = nil
+            return g
+        }
+        if let gate {
+            await gate.wait()
+        }
         return (TestMediaFixture.tinyJPEG, TestMediaFixture.tinyJPEG)
     }
 }

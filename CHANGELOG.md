@@ -2,6 +2,19 @@
 
 All notable changes to InterviewMate are documented in this file.
 
+## [Unreleased]
+
+### Security
+- **Untrusted Tag Escaping (`PromptBuilder`)**: Hardened `wrapUntrusted(_:tag:)` closing-tag escaping to neutralize whitespace-padded, zero-width/control-character, fullwidth-delimiter, and HTML-entity closing-tag variants while preserving normal text.
+- **Non-Blocking Memory Store File Open (`FileMemoryStore`)**: Added `O_NONBLOCK` on `open(..., O_RDONLY | O_NOFOLLOW)` (clearing `O_NONBLOCK` after `S_IFREG` verification) so a planted FIFO cannot block `loadGlobalMemory` or session loads indefinitely while holding the file-store lock.
+- **Clipboard Privacy & Bounds Hardening (`ContextMonitorService`, `DocumentImportService`)**: Expanded ignored sensitive/transient pasteboard UTI markers (`1Password`, `TransientPasteboardType`, `TypeIt4Me`, pasteboard generator, `KeeWeb`), added `changeCount` TOCTOU re-checks around pasteboard reads, re-based non-zero-`startIndex` `Data` slices and clamped negative `maxCharacters`, and prevented `Int.max` overflow in bounded document reads.
+- **Release Tag Verification (`.github/workflows/release.yml`)**: Validated `inputs.tag` and checked out `refs/tags/<tag>` on manual `workflow_dispatch` runs, asserting `HEAD` matches the resolved tag commit before building and publishing release assets.
+
+### Fixed
+- **Gemini 4+ Streaming & Live Session Reliability**: Surfaced in-band HTTP 200 SSE/JSON `error` payloads in `GeminiAPIClient` so pre-output fallback triggers cleanly; guarded `GeminiLiveWebSocketClient` proactive rollover error/exit paths with `sessionGeneration`; emitted silent `toolResponse` auto-acknowledgements for empty `delegate_to_reasoner` payloads and unsupported tool calls in `LiveWireCodec`.
+- **Audio, Vision & Stealth Concurrency Safety**: Compacted consumed bytes in `PCMChunkAccumulator` instead of retaining slices across long sessions; bounded extreme finite/non-finite ring-buffer sample rates and capacities; atomically displaced prior streams/sessions in `CoreAudioAndMicStreamService`, `LiveTranscriptionService`, `DynamicScreenWatcher`, and `ContextMonitorService`; guarded `FrameDiffGate` against backward wall-clock jumps; preserved `pendingFrameTarget` dimensions across mid-morph anchor snaps and display reconfiguration in `StealthWindowController`; and updated `StealthWindowGuard` and `ScreenCaptureKitService` self-audit/window-exclusion checks.
+- **ViewModel Persistence, Mode Locks & Live Observer Epochs**: Added generation/barrier serialization, top-of-task cancellation checks, and `deletedIDs` tracking across settings/session persistence and `flushPendingSaves()`, preserving unrelated session saves on delete and draining prior writes before scratch entry; isolated Maintenance vs. Interview stealth audits via `stealthAuditEpoch`; propagated listening epochs across Live Observer `inspect_screen` awaits; aligned follow-up thinking-level clamping and preset capture modes; and routed remaining Settings/Metadata toggles through `operatingMode == .maintenance` guards.
+
 ## [v0.0.4] — 2026-12-21
 
 Homebrew distribution, full live Gemini 4+ model selection (including `gemini-4-helium`), MIT open-source licensing, and GitHub contribution workflow.
