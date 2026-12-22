@@ -996,8 +996,8 @@ final class InterviewSessionViewModelTests: XCTestCase {
         let harness = ViewModelTestHarness(settings: settings)
         let vm = harness.viewModel
 
-        // Verify all 5 presets have valid Gemini 4+ defaults and distinct quick chips
-        XCTAssertEqual(InterviewPresetKind.allCases.count, 5)
+        // Verify all 6 presets have valid Gemini 4+ defaults and distinct quick chips
+        XCTAssertEqual(InterviewPresetKind.allCases.count, 6)
         for kind in InterviewPresetKind.allCases {
             let profile = InterviewPresetProfile.builtIn(for: kind)
             XCTAssertTrue(GeminiModel.isSupportedGemini4OrNewer(profile.defaultPrimaryModelID))
@@ -1061,6 +1061,27 @@ final class InterviewSessionViewModelTests: XCTestCase {
                 || researchSystem.contains("Speculative KV Quantization Deck"),
             "Research Deep Dive preset must inject Global Memory / Research Deck context"
         )
+
+        // Part C: Quant / Trading preset -> excludes Global Memory/CV/Decks while keeping Prep Brief, Quant chips & Carbon routing!
+        vm.selectPreset(.quant, applyRecommendedModels: true)
+        XCTAssertFalse(vm.activePresetProfile.usesGlobalMemory)
+        XCTAssertTrue(vm.activePresetProfile.usesPrepBrief)
+        XCTAssertEqual(vm.settings.selectedModelID, "gemini-4-carbon")
+        XCTAssertEqual(vm.settings.screenAnalysisModelID, "gemini-4-carbon")
+        XCTAssertTrue(vm.activePresetProfile.quickChips.contains(where: { $0.label == "Check Math" }))
+        XCTAssertTrue(vm.activePresetProfile.quickChips.contains(where: { $0.label == "Market Making" }))
+
+        await vm.submitQuickQuestion("What is the expected number of fair coin flips to see HTH?", forceStandalone: true)
+        let quantDone = await waitUntil { !(vm.currentAnswer?.isStreaming ?? true) }
+        XCTAssertTrue(quantDone)
+        let quantRequest = try XCTUnwrap(harness.geminiClient.recordedRequests.last)
+        XCTAssertEqual(quantRequest.modelID, "gemini-4-carbon")
+        let quantSystem = try XCTUnwrap(quantRequest.systemInstruction)
+        XCTAssertFalse(quantSystem.contains("SECRET_CV_MARKER_PAYMENT_LEDGER_2026"), "Quant preset must omit CV/Global Memory")
+        XCTAssertFalse(quantSystem.contains("SECRET_PROJECT_KV_QUANTIZER"), "Quant preset must omit Global project cards")
+        XCTAssertFalse(quantSystem.contains("RESEARCH_DECK_MARKER_SPECULATIVE_KV_FP8_ABLATION"), "Quant preset must omit uploaded Research Decks")
+        XCTAssertFalse(quantSystem.contains("Speculative KV Quantization Deck"), "Quant preset must omit uploaded Research Deck titles")
+        XCTAssertTrue(quantSystem.contains("SECRET_PREP_BRIEF_MARKER"), "Quant preset must preserve Active Prep Brief")
 
         await vm.shutdown()
     }

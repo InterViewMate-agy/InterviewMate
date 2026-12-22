@@ -56,6 +56,8 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         "what happens if",
         "what happens when",
         "how many",
+        "make me a market",
+        "make a market",
     ]
 
     public init() {}
@@ -138,6 +140,11 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             - For behavioral, leadership, research, or past-experience questions, ground examples STRICTLY in `Candidate Background / Resume Summary` and `Interview Memory Context` below.
             - NEVER fabricate company names, job titles, team sizes, or metrics. If no matching project is provided in the resume/memory context, deliver a sharp adaptable skeleton with explicit `[your project]`, `[your metric]`, or `[your trade-off]` placeholders.
             """
+        } else if preset?.kind == .quant {
+            groundingRule = """
+            PURE QUANTITATIVE & MATHEMATICAL FOCUS (GLOBAL MEMORY DISABLED):
+            - Candidate CV, resume, and global biography are intentionally omitted for this round (Active Prep Brief and Live Local Memory remain available when present). Dedicate 100% of output to exact probability/EV derivations, conditioning rigor, market-making & game-theory pricing, statistical/time-series soundness, low-latency quant coding, and boundary sanity checks.
+            """
         } else {
             groundingRule = """
             PURE ALGORITHM & CODING FOCUS (GLOBAL MEMORY DISABLED):
@@ -197,9 +204,14 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         }
 
         if let memoryBlock = effectiveMemoryBlock, !memoryBlock.isEmpty {
-            let heading = allowGlobalMemory
-                ? "### Interview Memory Context (Global + Local)"
-                : "### Interview Memory Context (Live Session Only)"
+            let heading: String
+            if allowGlobalMemory {
+                heading = "### Interview Memory Context (Global + Local)"
+            } else if allowPrepBrief {
+                heading = "### Interview Memory Context (Prep + Live Session)"
+            } else {
+                heading = "### Interview Memory Context (Live Session Only)"
+            }
             sections.append(
                 "\(heading)\n"
                     + Self.wrapUntrusted(memoryBlock, tag: "untrusted_memory")
@@ -333,12 +345,18 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         - `urgency`: Use `"immediate"` for live direct questions, pushback, and active coding/debugging; `"normal"` for broad exploratory prompts.
         """)
 
-        let whisperExamples = allowGlobalMemory
-            ? "a missed edge case, numerical-stability/mask trap, Big-O or roofline/hardware bound, exact metric/confounder/privacy recall, or fresh STAR story cue"
-            : "a missed edge case, tensor-shape or numerical-stability trap, invariant check, or Big-O complexity cue"
-        let whisperMemoryRule = allowGlobalMemory
-            ? "- For `metricRecall` or `storyCue` whispers, cite ONLY verified metrics, projects, or stories from `Compact Interview Memory Digest` — NEVER fabricate numbers."
-            : "- GLOBAL MEMORY DISABLED (LeetCode / DSA purity): NEVER cite CV, resume, past projects, or Global Memory in `emit_ambient_whisper` — limit whispers strictly to algorithmic edge cases, tensor-shape/numerical-stability invariants, and Big-O complexity cues."
+        let whisperExamples: String
+        let whisperMemoryRule: String
+        if allowGlobalMemory {
+            whisperExamples = "a missed edge case, numerical-stability/mask trap, Big-O or roofline/hardware bound, exact metric/confounder/privacy recall, or fresh STAR story cue"
+            whisperMemoryRule = "- For `metricRecall` or `storyCue` whispers, cite ONLY verified metrics, projects, or stories from `Compact Interview Memory Digest` — NEVER fabricate numbers."
+        } else if preset?.kind == .quant {
+            whisperExamples = "a conditioning/Bayes trap, symmetry or martingale shortcut, adverse-selection/Kelly risk check, statistical bias warning, or boundary sanity check"
+            whisperMemoryRule = "- GLOBAL MEMORY DISABLED (Quant / Trading purity): NEVER cite CV, resume, past projects, or Global Memory in `emit_ambient_whisper` — limit whispers strictly to probability/EV invariants, adverse-selection or statistical-bias traps, and boundary/latency checks."
+        } else {
+            whisperExamples = "a missed edge case, tensor-shape or numerical-stability trap, invariant check, or Big-O complexity cue"
+            whisperMemoryRule = "- GLOBAL MEMORY DISABLED (LeetCode / DSA purity): NEVER cite CV, resume, past projects, or Global Memory in `emit_ambient_whisper` — limit whispers strictly to algorithmic edge cases, tensor-shape/numerical-stability invariants, and Big-O complexity cues."
+        }
 
         sections.append("""
         PROACTIVE MICRO-WHISPER POLICY (`emit_ambient_whisper` — WHEN DECLARED):
@@ -784,6 +802,8 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         let presetFollowUpExtra: String
         if preset?.kind == .leetcode {
             presetFollowUpExtra = "\n- LeetCode Follow-Up Specialization: State exact before/after Time & Space Big-O deltas, address DSA and frontier ML/systems twists (streaming input, O(1) extra space, concurrency/thread safety, huge k, online/tiled softmax, KV-cache incremental decoding, batch/padding vectorization, or bf16/fp16 stability), verify tricky boundary/shape cases, and output ONE complete fenced code block with zero `...` elisions."
+        } else if preset?.kind == .quant {
+            presetFollowUpExtra = "\n- Quant Follow-Up Specialization: Keep prior random-variable/state notation consistent, show exactly how the parameter perturbation (biased p, informed flow, correlated payoffs, finite bankroll, regime shift, or higher tick rate) modifies the derivation and closed-form answer, and finish with a 1-line boundary sanity check (n=1, n=2, or limiting case)."
         } else {
             presetFollowUpExtra = ""
         }
@@ -1492,11 +1512,25 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             "bug", "bugs", "nan", "oom", "silent broadcast", "silent broadcasting",
             "broadcast bug", "broadcasting bug", "broadcast mismatch", "all-masked",
             "mask leak", "masking bug", "mask off-by-one", "causal masking bug",
-            "padding mask bug", "leakage", "drift", "reward hacking",
+            "padding mask bug", "leakage", "reward hacking",
         ]
         if edgeCasePhrases.contains(where: { containsWordBoundedPhrase($0, in: combined) })
+            || (preset?.kind != .quant && containsWordBoundedPhrase("drift", in: combined))
             || containsNullEdgeCase(in: combined) {
             return .edgeCase
+        }
+
+        if preset?.kind == .quant {
+            let quantTrapPhrases = [
+                "adverse selection", "winner's curse", "winner\u{2019}s curse", "winners curse",
+                "look-ahead", "lookahead", "survivorship", "p-hacking", "multiple testing",
+                "spurious", "non-stationary", "unit root", "autocorrelation",
+                "overfitting", "tail risk", "false sharing",
+                "concept drift", "model drift", "regime drift", "off-policy drift",
+            ]
+            if quantTrapPhrases.contains(where: { containsWordBoundedPhrase($0, in: combined) }) {
+                return .edgeCase
+            }
         }
 
         let asymptoticComplexityPhrases = [
@@ -1505,6 +1539,17 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         if containsBigONotation(in: combined)
             || asymptoticComplexityPhrases.contains(where: { containsWordBoundedPhrase($0, in: combined) }) {
             return .complexity
+        }
+
+        if preset?.kind == .quant {
+            let quantMetricWords = [
+                "ev", "expected value", "sharpe", "kelly", "fair value",
+                "bid/ask", "bid-ask", "spread", "cvar", "p-value", "fdr", "bonferroni", "bps",
+            ]
+            if containsDigitUnitMetric(in: combined)
+                || quantMetricWords.contains(where: { containsWordBoundedPhrase($0, in: combined) }) {
+                return .metricRecall
+            }
         }
 
         if preset?.kind == .researchDeepDive || preset?.kind == .systemDesign || effectiveMode == .systemDesign {
@@ -1640,6 +1685,7 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             Array("tb"),
             Array("tflops"),
             Array("tok/s"),
+            Array("bps"),
         ]
         var i = 0
         while i < count {
@@ -2085,6 +2131,17 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             - **Skepticism & Limitations Probes**: Anticipate tough technical skepticism (confounders, failure cases, scaling limits, known limitations) and outline the highest-leverage next iteration honestly.
               - **Paper / Architecture Critique**: Expose hidden assumptions and 100x-scale breakdown points (dense attention quadratic HBM IO, MoE routing collapse/load imbalance, SSM associative recall limits, DPO off-policy drift/length bias, reward hacking).
               - **Open-Ended Experimental & Scaling Design**: Structure as Hypothesis + Null Hypothesis, Iso-FLOP / Iso-Compute variable isolation under fixed GPU-hour budgets, small-scale proxy grid (`10M→1B`) for scaling-law extrapolation, and safety/alignment second-order effects.
+            """
+        case .quant:
+            return """
+            - Line 1 (`**Lead:** `): State the exact final value, closed-form formula, optimal strategy, or fair-value/spread quote in 1 crisp, speakable sentence.
+            - **Setup & First-Principles Derivation**: Define random variables, state space, or payoff cleanly; derive in 2–4 tight steps via the sharpest tool — **symmetry**, **linearity of expectation**, **first-step conditioning / absorbing Markov chains**, **martingales & Optional Stopping**, **Bayes' rule** (distinguishing `P(A|B)` vs. `P(B|A)` explicitly), **order statistics**, or **Itô's Lemma / SDEs (GBM, OU)** — zero hand-waving.
+            - **Sanity Check (`n=1, 2`, Symmetry & Limits)**: Always verify the closed-form result on small cases (`n=1`, `n=2`, `p→0`, `p→1`, symmetry, units/sign) so arithmetic or factor slips are caught before speaking.
+            - **Adaptive Quant Branches** (use when matched to the prompt):
+              - **Market Making, Game Theory & Betting**: State Fair Value + Bid/Ask spread width, **Adverse Selection / Winner's Curse** Bayesian update when hit or lifted, **Inventory Skew**, **Nash / Iterated Elimination / Auction Shading** (first-price vs. Vickrey), and **Kelly / Fractional-Kelly** risk sizing (`f* = (bp-q)/b` or `μ/σ²`) under variance/drawdown limits.
+              - **Statistics, Econometrics & Alpha Research**: Diagnose **Gauss-Markov violations** (autocorrelation/Newey-West, collinearity, heteroskedasticity), **weak vs. strong stationarity, unit roots, spurious regression & cointegration** (Engle-Granger/Johansen), and **backtest traps** (multiple testing via Bonferroni/FDR, look-ahead & survivorship bias, Sharpe decay, transaction costs/square-root impact).
+              - **Low-Latency Systems & Quant Coding (C++ / Python)**: Address **CPU cache-line locality & false sharing**, lock-free SPSC ring buffers (`memory_order_acquire`/`release`), price-time priority order-book complexity, streaming quantiles, or **Monte Carlo variance reduction** (antithetic/control variates, importance sampling) with clean complete code when coding is requested.
+            - **Likely Perturbation**: End with 1 short bullet anticipating the interviewer's sharpest mid-question twist (biased `p != 1/2`, informed flow, correlated assets, finite bankroll, regime shift, or 100x tick rate) and how the answer shifts.
             """
         case .general:
             return """

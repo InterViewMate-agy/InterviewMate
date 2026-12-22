@@ -115,6 +115,7 @@ All ambient stages live strictly inside the **single** `StealthPanel` (`windowCo
   - `.systemDesign` (*System Design*): Full memory + `gemini-4-carbon` (`high` thinking), Scale & Math / Bottlenecks / Failure Modes / Data Model chips.
   - `.behavioral` (*Behavioral / Leadership*): Full memory + `gemini-4-hydrogen` (`low` thinking), STAR framework + grounded impact chips.
   - `.researchDeepDive` (*Research & Project Deep Dive*): Full memory + uploaded research decks/docs + `gemini-4-carbon` (`high` thinking), Cite Metrics / Why Not Alt / Ablation / Limitations chips.
+  - `.quant` (*Quant / Trading*): Zero Global Memory / CV (`usesGlobalMemory = false`) while preserving Active Prep Brief + Live Local Memory (`usesPrepBrief = true`), `gemini-4-carbon` (`high` thinking), Check Math / Fast Intuition / Market Making / Edge & Risk / Code / Sim chips.
   - `.general` (*General Technical*): Full memory + `gemini-4-hydrogen` balanced Q&A.
 - **Multi-Screenshot Staging, Follow-Up Refinements & Diff-Aware Debug Mode**:
   - `PromptBuilderProtocol` supports multi-JPEG requests (`screenJPEGs: [Data]`), conversational follow-ups (`buildFollowUpRequest`, `RefinementPreset`: `debugScreen`, `optimize`, `edgeCases`, `shorter`, `spoken30s`), and debug-against-screen refinement (`buildDebugRefinementRequest` + `extractPrimaryCodeBlock` + `computeCodeDiff` returning `[CodeDiffLine]`).
@@ -187,7 +188,7 @@ All ambient stages live strictly inside the **single** `StealthPanel` (`windowCo
 ### Build & Package from Source
 
 ```bash
-# Run full unit test suite (160 tests: Core 69 + Platform 56 + App 35)
+# Run full unit test suite (163 tests: Core 72 + Platform 56 + App 35)
 swift test
 
 # Stage, clear extended attributes, inside-out codesign in /tmp, and atomically swap build/InterviewMate.app
@@ -240,7 +241,7 @@ Sources/
   InterviewMateUI/
   InterviewMateApp/
 Tests/
-  InterviewMateCoreTests/     # 69 tests
+  InterviewMateCoreTests/     # 72 tests
   InterviewMatePlatformTests/ # 56 tests
-  InterviewMateAppTests/      # 35 tests (160 total)
+  InterviewMateAppTests/      # 35 tests (163 total)
 ```

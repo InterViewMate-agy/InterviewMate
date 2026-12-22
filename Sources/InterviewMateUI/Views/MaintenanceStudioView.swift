@@ -212,7 +212,7 @@ public struct MaintenanceStudioView: View {
                     }
                 }
                 .padding(.horizontal, 26)
-                .padding(.vertical, 22)
+                .padding(.vertical, 18)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -275,7 +275,7 @@ public struct MaintenanceStudioView: View {
 
     private var launchTabContent: some View {
         let activeProfile = viewModel.activePresetProfile
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 11) {
             if let status = viewModel.memoryStatusMessage, viewModel.memoryStatusIsError {
                 HStack(spacing: 8) {
                     Circle()
@@ -304,7 +304,7 @@ public struct MaintenanceStudioView: View {
                         QuietTag(
                             text: activeProfile.usesGlobalMemory
                                 ? "Global + \(viewModel.globalMemory.documents.count) Docs"
-                                : "No Global Memory",
+                                : (activeProfile.usesPrepBrief ? "Prep + Live Only" : "No Global Memory"),
                             dotColor: activeProfile.usesGlobalMemory ? HUDTheme.statusGreen : HUDTheme.accent
                         )
                         Spacer(minLength: 4)
@@ -323,7 +323,7 @@ public struct MaintenanceStudioView: View {
                             QuietChipButton(
                                 systemImage: "bolt",
                                 label: "Scratch",
-                                isSelected: useScratchForLaunch || (!activeProfile.usesGlobalMemory && viewModel.activeSession == nil)
+                                isSelected: useScratchForLaunch || (!activeProfile.usesGlobalMemory && !activeProfile.usesPrepBrief && viewModel.activeSession == nil)
                             ) {
                                 useScratchForLaunch = true
                             }
@@ -405,7 +405,8 @@ public struct MaintenanceStudioView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(13)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(HUDTheme.statusGreen.opacity(0.06))
@@ -415,8 +416,8 @@ public struct MaintenanceStudioView: View {
                     .strokeBorder(HUDTheme.statusGreen.opacity(0.24), lineWidth: 0.85)
             )
 
-            // 3. 5 Specialized Interview Preset Cards
-            VStack(alignment: .leading, spacing: 9) {
+            // 3. 6 Specialized Interview Preset Cards
+            VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Text("SPECIALIZED INTERVIEW PRESETS")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -429,7 +430,7 @@ public struct MaintenanceStudioView: View {
 
                 LazyVGrid(
                     columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                    spacing: 10
+                    spacing: 8
                 ) {
                     ForEach(InterviewPresetKind.allCases) { kind in
                         presetCard(for: kind)
@@ -520,20 +521,22 @@ public struct MaintenanceStudioView: View {
 
         return Button {
             viewModel.selectPreset(kind)
-            if !profile.usesGlobalMemory {
+            if !profile.usesGlobalMemory && !profile.usesPrepBrief {
                 useScratchForLaunch = true
             } else {
                 useScratchForLaunch = false
             }
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text(profile.displayName)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(HUDTheme.textPrimary)
                     Spacer(minLength: 4)
-                    if !profile.usesGlobalMemory {
+                    if !profile.usesGlobalMemory && !profile.usesPrepBrief {
                         QuietTag(text: "No Global Memory", dotColor: HUDTheme.accent)
+                    } else if !profile.usesGlobalMemory {
+                        QuietTag(text: "Prep + Live Only", dotColor: HUDTheme.accent)
                     } else if kind == .researchDeepDive {
                         QuietTag(text: "Docs + Decks", dotColor: HUDTheme.statusGreen)
                     } else {
@@ -572,7 +575,8 @@ public struct MaintenanceStudioView: View {
                     }
                 }
             }
-            .padding(11)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)

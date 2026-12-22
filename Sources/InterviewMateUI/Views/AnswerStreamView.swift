@@ -338,7 +338,10 @@ struct AnswerStreamView: View {
                 HStack(spacing: 6) {
                     QuietTag(text: preset.displayName, dotColor: HUDTheme.statusGreen)
                     if !preset.usesGlobalMemory {
-                        QuietTag(text: "No Global Memory", dotColor: HUDTheme.accent)
+                        QuietTag(
+                            text: preset.usesPrepBrief ? "Prep + Live Only" : "No Global Memory",
+                            dotColor: HUDTheme.accent
+                        )
                     }
                 }
                 Text("Stealth Interview Mode active")

@@ -2891,7 +2891,10 @@ public final class InterviewSessionViewModel {
         settings.context.answerStyle = profile.answerStyle
         if applyRecommendedModels {
             settings.selectedModelID = profile.defaultPrimaryModelID
-            if profile.interviewMode == .coding || profile.interviewMode == .systemDesign {
+            if profile.interviewMode == .coding
+                || profile.interviewMode == .systemDesign
+                || profile.kind == .quant
+                || profile.kind == .researchDeepDive {
                 settings.screenAnalysisModelID = profile.defaultPrimaryModelID
             }
             settings.fallbackModelChain = AppSettings.sanitizeFallbackChain(profile.defaultFallbackChain)
@@ -5032,7 +5035,7 @@ public final class InterviewSessionViewModel {
             apiBackend: .geminiDeveloper,
             pipelineMode: .liveObserver,
             selectedModelID: "gemini-4-hydrogen",
-            screenAnalysisModelID: preset == .systemDesign || preset == .researchDeepDive ? "gemini-4-carbon" : "gemini-4-neon",
+            screenAnalysisModelID: (preset == .systemDesign || preset == .researchDeepDive || preset == .quant) ? "gemini-4-carbon" : "gemini-4-neon",
             enableModeAwareModelRouting: true,
             fallbackModelChain: ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"],
             selectedPreset: preset,

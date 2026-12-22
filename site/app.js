@@ -75,7 +75,7 @@
       src: "assets/v3-maintenance-launch.png",
       width: 2040,
       height: 1360,
-      alt: "InterviewMate Maintenance Studio showing the 5 specialized interview presets, Ambient Presence configuration, Gemini 4+ chain, and launch CTA",
+      alt: "InterviewMate Maintenance Studio showing the 6 specialized interview presets, Ambient Presence configuration, Gemini 4+ chain, and launch CTA",
       caption:
         "Maintenance Studio — configure Ambient Presence, Frosted Glass, Gemini 4+ fallback chains, presets, and multi-display routing before the call.",
       bezelClass: "is-studio",
@@ -164,7 +164,7 @@
     (idx, opts) => setSlide(idx, opts)
   );
 
-  // 2. Interactive 5-Preset Detail Switcher
+  // 2. Interactive 6-Preset Detail Switcher
   const presets = [
     {
       name: "LeetCode & DSA",
@@ -201,6 +201,15 @@
       memory: "Research Decks + Project Briefs + Architecture Docs + Live Commitments.",
       chain: "gemini-4-carbon → gemini-4-neon → gemini-4-hydrogen",
       chips: ["Cite Metrics", "Why Not Alt?", "Ablation / Eval", "Limitations & Next", "30s Pitch"],
+    },
+    {
+      name: "Quant & Trading",
+      modeNote: "Quantitative · High Thinking",
+      focus:
+        "Probability, expected value, martingales, market making & adverse selection, game theory, statistics/time-series, and low-latency quant coding with boundary sanity checks.",
+      memory: "Prep Brief + Live Local Only — Global CV/biography excluded to keep derivations distraction-free.",
+      chain: "gemini-4-carbon → gemini-4-neon → gemini-4-hydrogen",
+      chips: ["Check Math", "Fast Intuition", "Market Making", "Edge & Risk", "Code / Sim"],
     },
     {
       name: "General Technical",

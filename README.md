@@ -58,12 +58,13 @@ Expands seamlessly when an answer includes code, diffs, or deeper trade-offs —
 
 ---
 
-## Built for Real Technical & ML Interviews
+## Built for Real Technical, ML & Quant Interviews
 
 - **LeetCode / DSA & ML Coding** — Algorithms, from-scratch NumPy/PyTorch ML primitives, and progressive multi-part systems coding with zero CV clutter.
 - **System Design** — Distributed systems, LLM serving/VRAM/KV-cache math, RecSys, and on-device architectures.
 - **Behavioral & Leadership** — Resume-grounded STAR stories with automatic story-uniqueness tracking.
 - **Research & Project Deep Dive** — Grounded defense of uploaded papers/decks, ablations, critiques, and experimental design.
+- **Quant / Trading** — Probability, expected value, martingales, market making & adverse selection, game theory, econometrics/time-series, and low-latency C++/Monte Carlo coding (zero CV clutter, preserves Prep Briefs).
 - **General Technical** — Concise technical Q&A and first-principles math / ML theory derivations.
 
 ---

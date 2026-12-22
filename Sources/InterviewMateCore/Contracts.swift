@@ -497,6 +497,7 @@ public enum InterviewPresetKind: String, Codable, Sendable, CaseIterable, Identi
     case systemDesign
     case behavioral
     case researchDeepDive
+    case quant
     case general
 
     public var id: String { rawValue }
@@ -821,6 +822,50 @@ public struct InterviewPresetProfile: Identifiable, Codable, Sendable, Equatable
                     ),
                 ],
                 observerFocusHint: "Track deep technical probes into the candidate's past projects, papers, decks, architecture critiques, baselines, confounders, iso-FLOP scaling-law experiment design, ablations, loss spikes, and production metrics. Prioritize slides, loss curves, and diagrams when screen vision is enabled."
+            )
+
+        case .quant:
+            return InterviewPresetProfile(
+                kind: .quant,
+                displayName: "Quant / Trading",
+                shortName: "Quant",
+                tagline: "Probability, expected value, market making, game theory, stochastic calculus, statistics, and low-latency quant coding.",
+                interviewMode: .general,
+                answerStyle: .deepTechnical,
+                usesGlobalMemory: false,
+                usesPrepBrief: true,
+                usesLiveLocalMemory: true,
+                defaultPrimaryModelID: "gemini-4-carbon",
+                defaultFallbackChain: ["gemini-4-neon", "gemini-4-hydrogen"],
+                defaultThinkingLevel: .high,
+                quickChips: [
+                    PresetQuickChip(
+                        id: "quant-verify",
+                        label: "Check Math",
+                        promptText: "Re-verify every algebraic, probability, and expectation step from scratch. Test small cases (n=1, n=2, p=0, p=1/2) and symmetry checks to catch any sign, factor, or off-by-one error."
+                    ),
+                    PresetQuickChip(
+                        id: "quant-intuition",
+                        label: "Fast Intuition",
+                        promptText: "Give the cleanest symmetry, linearity-of-expectation, first-step conditioning, or martingale insight so I can explain the answer aloud in 20 seconds."
+                    ),
+                    PresetQuickChip(
+                        id: "quant-mm",
+                        label: "Market Making",
+                        promptText: "Frame this as a live market-making quote: fair value, bid/ask spread width, adverse selection (informed flow), inventory skew, and exact Bayesian update rule when hit or lifted."
+                    ),
+                    PresetQuickChip(
+                        id: "quant-edge",
+                        label: "Edge & Risk",
+                        promptText: "Identify tail risk, variance/Kelly sizing, extreme-parameter limits (p->0, N->infinity), or statistical traps (multiple testing, look-ahead bias, autocorrelation, non-stationarity, overfitting)."
+                    ),
+                    PresetQuickChip(
+                        id: "quant-sim",
+                        label: "Code / Sim",
+                        promptText: "Provide clean Python/NumPy Monte Carlo verification (with variance reduction if helpful) or low-latency C++ implementation with exact complexity and sanity output."
+                    ),
+                ],
+                observerFocusHint: "Focus strictly on probability/expected-value setups, stopping-time/Markov/martingale puzzles, market-making quotes and adverse-selection updates, game-theory/auction rules, statistics/regression/time-series/stochastic-calculus prompts, and low-latency quant coding constraints. Track mid-question parameter perturbations and follow-up twists."
             )
 
         case .general:

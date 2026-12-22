@@ -379,7 +379,7 @@ enum InteractiveE2EHarness {
         }
 
         // =========================================================================
-        // CHECK 6: Multi-Display routing & 5 specialized Interview Presets
+        // CHECK 6: Multi-Display routing & 6 specialized Interview Presets
         // =========================================================================
         do {
             vm.refreshConnectedDisplays()
@@ -387,26 +387,33 @@ enum InteractiveE2EHarness {
             vm.setHUDDisplayMode(.primaryDisplay)
             vm.setCaptureDisplayMode(.followInterviewApp)
 
-            var allPresetsValid = InterviewPresetKind.allCases.count == 5
+            var allPresetsValid = InterviewPresetKind.allCases.count == 6
             for kind in InterviewPresetKind.allCases {
                 let p = InterviewPresetProfile.builtIn(for: kind)
                 if !GeminiModel.isSupportedGemini4OrNewer(p.defaultPrimaryModelID) || p.quickChips.isEmpty {
                     allPresetsValid = false
                 }
             }
+            let quantProfile = InterviewPresetProfile.builtIn(for: .quant)
+            let quantOK = !quantProfile.usesGlobalMemory
+                && quantProfile.usesPrepBrief
+                && quantProfile.usesLiveLocalMemory
+                && quantProfile.defaultPrimaryModelID == "gemini-4-carbon"
+                && quantProfile.quickChips.count == 5
             vm.selectPreset(.leetcode)
 
             let ok = displaysOK
                 && allPresetsValid
+                && quantOK
                 && vm.settings.hudDisplayMode == .primaryDisplay
                 && vm.settings.captureDisplayMode == .followInterviewApp
                 && vm.settings.selectedPreset == .leetcode
                 && !vm.activePresetProfile.usesGlobalMemory
             record(
                 6,
-                "Multi-Display routing & 5 specialized Interview Presets",
+                "Multi-Display routing & 6 specialized Interview Presets",
                 ok,
-                "displays=\(vm.connectedDisplays.count), presets=\(InterviewPresetKind.allCases.count), active=\(vm.settings.selectedPreset.rawValue)"
+                "displays=\(vm.connectedDisplays.count), presets=\(InterviewPresetKind.allCases.count), quantOK=\(quantOK), active=\(vm.settings.selectedPreset.rawValue)"
             )
         }
 
