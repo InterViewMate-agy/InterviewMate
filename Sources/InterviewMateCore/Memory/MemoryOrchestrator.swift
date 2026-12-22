@@ -669,6 +669,9 @@ public struct MemoryOrchestrator: MemoryOrchestratorProtocol, Sendable {
     }
 
     private func resolvedPrepThinkingLevel(for model: GeminiModel) -> ThinkingLevel {
+        guard model.supportedThinkingLevels.contains(.low) else {
+            return .auto
+        }
         if model.defaultThinkingLevel == .auto || model.defaultThinkingLevel == .minimal {
             return .low
         }

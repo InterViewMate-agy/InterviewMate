@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Unit Tests & Bundle Verification (macos-15)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print macOS and Swift toolchain versions
+        run: |
+          sw_vers
+          swift --version
+          xcodebuild -version
+
+      - name: Validate shell scripts and showcase JS
+        run: |
+          for script in Scripts/*.sh; do
+            bash -n "${script}"
+          done
+          node --check site/app.js
+
+      - name: Verify Info.plist stealth defaults
+        run: |
+          plutil -lint Resources/Info.plist
+          LSUI="$(plutil -extract LSUIElement raw Resources/Info.plist)"
+          if [[ "${LSUI}" != "true" ]]; then
+            echo "Error: Resources/Info.plist LSUIElement must be true (got '${LSUI}')." >&2
+            exit 1
+          fi
+
+      - name: Run Swift unit test suite
+        run: swift test
+
+      - name: Build and verify signed Release .app bundle
+        env:
+          CODESIGN_IDENTITY: "-"
+        run: |
+          ./Scripts/bundle_app.sh release
+          plutil -lint build/InterviewMate.app/Contents/Info.plist
+          codesign --verify --deep --strict build/InterviewMate.app
+
+      - name: Validate Homebrew Cask generator
+        run: |
+          ./Scripts/render_homebrew_cask.sh \
+            --version "$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)" \
+            --sha256 "0000000000000000000000000000000000000000000000000000000000000000" \
+            --output /tmp/interviewmate-ci.rb
+          ruby -c /tmp/interviewmate-ci.rb

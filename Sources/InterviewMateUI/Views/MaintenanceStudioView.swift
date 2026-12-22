@@ -28,10 +28,19 @@ public struct MaintenanceStudioView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             viewModel.refreshConnectedDisplays()
+            if viewModel.selectedMaintenanceTab == .models,
+               !viewModel.isPreviewMode,
+               viewModel.effectiveAPIKey != nil,
+               !viewModel.hasSyncedLiveModels {
+                Task { await viewModel.refreshModels(silent: true) }
+            }
         }
         .onChange(of: viewModel.selectedMaintenanceTab) { _, tab in
             if tab == .launch || tab == .settings {
                 viewModel.refreshConnectedDisplays()
+            }
+            if tab == .models, !viewModel.isPreviewMode, viewModel.effectiveAPIKey != nil, !viewModel.hasSyncedLiveModels {
+                Task { await viewModel.refreshModels(silent: true) }
             }
         }
         .onChange(of: viewModel.activeSession?.id) { _, newID in
@@ -56,7 +65,7 @@ public struct MaintenanceStudioView: View {
                         Text("Studio")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(HUDTheme.textSecondary)
-                        Text("v0.0.3")
+                        Text("v0.0.4")
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(HUDTheme.textMuted)
                     }
@@ -794,25 +803,34 @@ public struct MaintenanceStudioView: View {
             }
 
             // Quick add chips from Gemini 4+ catalog + custom Gemini 4+ ID input
-            HStack(spacing: 6) {
-                ForEach(viewModel.availableReasonerModels) { model in
-                    let alreadyIn = viewModel.settings.fallbackModelChain.contains { $0.caseInsensitiveCompare(model.id) == .orderedSame }
-                    if !alreadyIn {
-                        QuietChipButton(systemImage: "plus", label: shortModelName(model.id)) {
-                            _ = viewModel.addFallbackModel(model.id)
+            VStack(alignment: .leading, spacing: 8) {
+                let addableModels = viewModel.availableReasonerModels.filter { model in
+                    !viewModel.settings.fallbackModelChain.contains { $0.caseInsensitiveCompare(model.id) == .orderedSame }
+                }
+                if !addableModels.isEmpty {
+                    PreviewSafeScrollView(.horizontal, showsIndicators: false, isPreviewMode: viewModel.isPreviewMode) {
+                        HStack(spacing: 6) {
+                            ForEach(addableModels) { model in
+                                QuietChipButton(systemImage: "plus", label: shortModelName(model.id)) {
+                                    _ = viewModel.addFallbackModel(model.id)
+                                }
+                            }
                         }
                     }
                 }
-                Spacer(minLength: 8)
-                InlineTextFieldBox(
-                    placeholder: "Add Gemini 4+ fallback ID...",
-                    text: $viewModel.customFallbackModelID,
-                    isPreviewMode: viewModel.isPreviewMode,
-                    monospaced: true,
-                    onSubmit: addCustomFallback
-                )
-                .frame(maxWidth: 240)
-                QuietChipButton(label: "Add", action: addCustomFallback)
+
+                HStack(spacing: 6) {
+                    InlineTextFieldBox(
+                        placeholder: "Custom Gemini 4+ fallback ID...",
+                        text: $viewModel.customFallbackModelID,
+                        isPreviewMode: viewModel.isPreviewMode,
+                        monospaced: true,
+                        onSubmit: addCustomFallback
+                    )
+                    .frame(maxWidth: 280)
+                    QuietChipButton(label: "Add", action: addCustomFallback)
+                    Spacer(minLength: 0)
+                }
             }
         }
     }
@@ -860,14 +878,30 @@ public struct MaintenanceStudioView: View {
                                         .strokeBorder(selected ? HUDTheme.accent : Color.white.opacity(0.24), lineWidth: 1.2)
                                         .frame(width: 13, height: 13)
                                 )
-                            VStack(alignment: .leading, spacing: 1.5) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text(model.displayName)
                                         .font(.system(size: 12, weight: selected ? .semibold : .medium))
                                         .foregroundStyle(HUDTheme.textPrimary)
+                                        .lineLimit(1)
                                     Text(model.tier.displayName)
                                         .font(.system(size: 10))
                                         .foregroundStyle(HUDTheme.textMuted)
+                                    if !model.isCuratedPreset {
+                                        QuietTag(text: "API", dotColor: HUDTheme.statusGreen)
+                                    }
+                                }
+                                HStack(spacing: 6) {
+                                    Text(model.id)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(HUDTheme.accent.opacity(0.85))
+                                        .lineLimit(1)
+                                    if let contextHint = formatTokenWindow(input: model.inputTokenLimit, output: model.outputTokenLimit) {
+                                        Text("· \(contextHint)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(HUDTheme.textMuted)
+                                            .lineLimit(1)
+                                    }
                                 }
                                 Text(model.description)
                                     .font(.system(size: 10.5))
@@ -1594,6 +1628,25 @@ public struct MaintenanceStudioView: View {
     private func shortModelName(_ modelID: String) -> String {
         let found = GeminiModel.find(id: modelID, in: viewModel.availableReasonerModels + GeminiModel.curatedPresets)
         return found.displayName.replacingOccurrences(of: "Gemini ", with: "")
+    }
+
+    private func formatTokenWindow(input: Int?, output: Int?) -> String? {
+        func compact(_ count: Int) -> String {
+            if count >= 1_000_000 {
+                let m = Double(count) / 1_048_576.0
+                return abs(m.rounded() - m) < 0.05 ? "\(Int(m.rounded()))M" : String(format: "%.1fM", m)
+            } else if count >= 1_000 {
+                let k = Double(count) / 1_024.0
+                return "\(Int(k.rounded()))k"
+            }
+            return "\(count)"
+        }
+        switch (input, output) {
+        case let (i?, o?): return "\(compact(i)) in / \(compact(o)) out"
+        case let (i?, nil): return "\(compact(i)) in"
+        case let (nil, o?): return "\(compact(o)) out"
+        case (nil, nil): return nil
+        }
     }
 }
 

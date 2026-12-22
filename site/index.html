@@ -33,7 +33,7 @@
             target="_blank"
             rel="noopener noreferrer"
           >
-            Download v0.0.3
+            Download v0.0.4
           </a>
         </div>
       </div>
@@ -45,7 +45,7 @@
         <div class="container">
           <div class="eyebrow">
             <span class="stealth-dot" aria-hidden="true"></span>
-            <span>Native macOS · Ambient Gemini 4+ · v0.0.3</span>
+            <span>Native macOS · Ambient Gemini 4+ · v0.0.4</span>
           </div>
 
           <h1>Invisible when<br />it counts.</h1>
@@ -62,7 +62,7 @@
               target="_blank"
               rel="noopener noreferrer"
             >
-              Download v0.0.3
+              Download v0.0.4
             </a>
             <a class="btn btn-quiet" href="#modes">Explore Modes</a>
           </div>
@@ -220,7 +220,7 @@
             </div>
             <div class="fact-cell">
               <div class="fact-value">Gemini 4+</div>
-              <div class="fact-desc">Silent <code>gemini-4-live</code> whispers &amp; observer + Carbon, Neon &amp; Hydrogen chain.</div>
+              <div class="fact-desc">Silent <code>gemini-4-live</code> whispers &amp; observer + Carbon, Neon, Helium &amp; Hydrogen chain.</div>
             </div>
             <div class="fact-cell">
               <div class="fact-value">Top-Center</div>
@@ -377,35 +377,35 @@
 
           <div class="install-grid">
             <div class="panel-card">
-              <h3>Install v0.0.3</h3>
-              <p class="panel-sub">Native Apple Silicon macOS Installer (<code>.pkg</code>) — installs straight into <code>/Applications</code>.</p>
+              <h3>Install v0.0.4</h3>
+              <p class="panel-sub">Install via <strong>Homebrew</strong> (recommended) or download the native macOS <code>.pkg</code> installer.</p>
 
               <ol class="steps-list">
                 <li class="step-row">
                   <span class="step-num">1</span>
                   <div class="step-body">
-                    <div class="step-title">Download the macOS installer (<code>.pkg</code>)</div>
-                    <p class="step-desc">
-                      Grab <code>InterviewMate-v0.0.3-macos-arm64.pkg</code> (or portable <code>.zip</code>) from
-                      <a
-                        href="https://github.com/InterViewMate-agy/InterviewMate/releases/latest"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        >GitHub Releases</a
-                      >.
-                    </p>
+                    <div class="step-title">Install with Homebrew (Recommended)</div>
+                    <p class="step-desc">Installs into <code>/Applications/InterviewMate.app</code> and clears ad-hoc quarantine once (zero <code>sudo</code>):</p>
+                    <div class="cmd-box">
+                      <code id="quarantine-cmd">brew install --cask InterViewMate-agy/tap/interviewmate &amp;&amp; xattr -dr com.apple.quarantine /Applications/InterviewMate.app</code>
+                      <button class="copy-btn" id="copy-quarantine-btn" type="button">Copy</button>
+                    </div>
                   </div>
                 </li>
 
                 <li class="step-row">
                   <span class="step-num">2</span>
                   <div class="step-body">
-                    <div class="step-title">Install to <code>/Applications</code> &amp; clear quarantine once</div>
-                    <p class="step-desc">For ad-hoc signed releases, run once in Terminal (or approve via System Settings → Privacy &amp; Security):</p>
-                    <div class="cmd-box">
-                      <code id="quarantine-cmd">sudo installer -pkg ~/Downloads/InterviewMate-v0.0.3-macos-arm64.pkg -target / &amp;&amp; sudo xattr -dr com.apple.quarantine /Applications/InterviewMate.app</code>
-                      <button class="copy-btn" id="copy-quarantine-btn" type="button">Copy</button>
-                    </div>
+                    <div class="step-title">Or download the macOS installer (<code>.pkg</code> / <code>.zip</code>)</div>
+                    <p class="step-desc">
+                      Grab <code>InterviewMate-v0.0.4-macos-arm64.pkg</code> (or portable <code>.zip</code>) from
+                      <a
+                        href="https://github.com/InterViewMate-agy/InterviewMate/releases/latest"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        >GitHub Releases</a
+                      >, then run <code>sudo installer -pkg ~/Downloads/InterviewMate-v0.0.4-macos-arm64.pkg -target / &amp;&amp; sudo xattr -dr com.apple.quarantine /Applications/InterviewMate.app</code>.
+                    </p>
                   </div>
                 </li>
 
@@ -414,15 +414,15 @@
                   <div class="step-body">
                     <div class="step-title">Configure in Maintenance Studio → Enter Stealth Mode</div>
                     <p class="step-desc">
-                      Save your Google AI Studio key, pick a preset and display routing, then launch into Locked
-                      Interview Mode.
+                      Save your Google AI Studio key to sync all live Gemini 4+ models, pick a preset and display routing,
+                      then launch into Locked Interview Mode.
                     </p>
                   </div>
                 </li>
               </ol>
 
               <p class="source-footnote">
-                Prefer building from Swift 6 source? Run <code>./Scripts/package_pkg.sh release</code> from the
+                MIT licensed · Prefer building from Swift 6 source? Run <code>./Scripts/package_pkg.sh release</code> from the
                 <a
                   href="https://github.com/InterViewMate-agy/InterviewMate"
                   target="_blank"
@@ -536,10 +536,22 @@
       <div class="container footer-inner">
         <div class="footer-brand">
           <img src="assets/logo.png" alt="" width="20" height="20" aria-hidden="true" />
-          <span>InterviewMate v0.0.3</span>
+          <span>InterviewMate v0.0.4</span>
         </div>
         <div class="footer-meta">
           <span>macOS 14+ Apple Silicon</span>
+          <a
+            href="https://github.com/InterViewMate-agy/InterviewMate/blob/main/LICENSE"
+            target="_blank"
+            rel="noopener noreferrer"
+            >MIT License</a
+          >
+          <a
+            href="https://github.com/InterViewMate-agy/InterviewMate/blob/main/CONTRIBUTING.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Contributing</a
+          >
           <a
             href="https://github.com/InterViewMate-agy/InterviewMate/releases/latest"
             target="_blank"

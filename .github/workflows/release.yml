@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to package and publish (e.g. v0.0.3)"
+        description: "Release tag to package and publish (e.g. v0.0.4)"
         required: true
         type: string
 
@@ -45,6 +45,7 @@ jobs:
           fi
           echo "Verified Info.plist version '${PLIST_VER}' matches tag '${TAG}'."
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${EXPECTED_VER}" >> "${GITHUB_OUTPUT}"
           echo "pkg_asset=InterviewMate-${TAG}-macos-arm64.pkg" >> "${GITHUB_OUTPUT}"
           echo "zip_asset=InterviewMate-${TAG}-macos-arm64.zip" >> "${GITHUB_OUTPUT}"
 
@@ -65,8 +66,10 @@ jobs:
           plutil -lint build/InterviewMate.app/Contents/Info.plist
           codesign --verify --deep --strict build/InterviewMate.app
 
-      - name: Package macOS installer (.pkg), portable archive (.zip), and SHA-256 checksums
+      - name: Package macOS installer (.pkg), portable archive (.zip), Homebrew Cask, and SHA-256 checksums
+        id: package
         env:
+          VERSION: ${{ steps.meta.outputs.version }}
           PKG_ASSET: ${{ steps.meta.outputs.pkg_asset }}
           ZIP_ASSET: ${{ steps.meta.outputs.zip_asset }}
         run: |
@@ -78,6 +81,14 @@ jobs:
             shasum -a 256 "${PKG_ASSET}" "${ZIP_ASSET}" > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
+          ZIP_SHA256="$(shasum -a 256 "dist/${ZIP_ASSET}" | awk '{print $1}')"
+          echo "zip_sha256=${ZIP_SHA256}" >> "${GITHUB_OUTPUT}"
+          ./Scripts/render_homebrew_cask.sh \
+            --version "${VERSION}" \
+            --sha256 "${ZIP_SHA256}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --output "dist/interviewmate.rb"
+          ruby -c "dist/interviewmate.rb"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -87,6 +98,7 @@ jobs:
             dist/${{ steps.meta.outputs.pkg_asset }}
             dist/${{ steps.meta.outputs.zip_asset }}
             dist/SHA256SUMS.txt
+            dist/interviewmate.rb
 
       - name: Create or update GitHub Release
         env:
@@ -99,11 +111,18 @@ jobs:
           cat > "${NOTES_FILE}" <<EOF
           ## InterviewMate ${TAG} (macOS arm64)
 
-          Native macOS 14+ (Swift 6) ambient stealth interview copilot featuring 4-stage Ambient Presence under your webcam (\`236×36\` Dormant Capsule → \`560×104\` Whisper Ribbon → Expanded HUD → Auto-Recede), proactive \`gemini-4-live\` \`emit_ambient_whisper\` micro-whispers, Matte Obsidian & Frosted Glass stealth surfaces (\`cgSharingState == 0\`), zero-Accessibility hover-to-wake / ghost dimming, Dual-Mode separation (Maintenance Studio + Locked Interview Mode), Gemini 4+ models with user-configurable fallback chains, 6 Frontier ML & Quant-calibrated presets (including Quant / Trading), 19 Carbon shortcuts (including \`⌥⇧W\`), 163 unit tests, and an 18-workflow real-app interactive E2E harness.
+          Native macOS 14+ (Swift 6, MIT licensed) ambient stealth interview copilot featuring 4-stage Ambient Presence under your webcam (\`236×36\` Dormant Capsule → \`560×104\` Whisper Ribbon → Expanded HUD → Auto-Recede), proactive \`gemini-4-live\` \`emit_ambient_whisper\` micro-whispers, Matte Obsidian & Frosted Glass stealth surfaces (\`cgSharingState == 0\`), zero-Accessibility hover-to-wake / ghost dimming, Dual-Mode separation (Maintenance Studio + Locked Interview Mode), full live Gemini 4+ model selection (\`gemini-4-hydrogen\`, \`gemini-4-helium\`, \`gemini-4-neon\`, \`gemini-4-carbon\`, \`gemini-4-live\`, plus live \`/v1beta/models\` discovery and user-configurable fallback chains), 6 Frontier ML & Quant-calibrated presets, 19 Carbon shortcuts (including \`⌥⇧W\`), Homebrew Cask support, 164 unit tests, and an 18-workflow real-app interactive E2E harness.
 
           ### Install
 
-          #### Option 1 — macOS Installer (\`.pkg\`, Recommended)
+          #### Option 1 — Homebrew (Recommended)
+          \`\`\`bash
+          brew install --cask InterViewMate-agy/tap/interviewmate
+          xattr -dr com.apple.quarantine /Applications/InterviewMate.app
+          \`\`\`
+          *(Upgrade anytime with \`brew upgrade --cask interviewmate\`.)*
+
+          #### Option 2 — macOS Installer (\`.pkg\`)
           Installs cleanly into \`/Applications/InterviewMate.app\`:
           \`\`\`bash
           sudo installer -pkg ${PKG_ASSET} -target /
@@ -112,7 +131,7 @@ jobs:
           \`\`\`
           *(Prefer the GUI installer? Run \`xattr -d com.apple.quarantine ${PKG_ASSET} && open ${PKG_ASSET}\` or approve via **System Settings → Privacy & Security → Open Anyway**.)*
 
-          #### Option 2 — Portable Archive (\`.zip\`)
+          #### Option 3 — Portable Archive (\`.zip\`)
           \`\`\`bash
           unzip ${ZIP_ASSET}
           xattr -dr com.apple.quarantine InterviewMate.app
@@ -140,3 +159,29 @@ jobs:
               --title "InterviewMate ${TAG}" \
               --notes-file "${NOTES_FILE}"
           fi
+
+      - name: Sync Homebrew Tap Cask (optional when HOMEBREW_TAP_TOKEN is configured)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if [[ -z "${TAP_TOKEN}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret not set; skipping automatic tap push (dist/interviewmate.rb uploaded as workflow artifact)."
+            exit 0
+          fi
+          TAP_OWNER="${GITHUB_REPOSITORY%%/*}"
+          TAP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TAP_DIR}"' EXIT
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_OWNER}/homebrew-tap.git" "${TAP_DIR}"
+          mkdir -p "${TAP_DIR}/Casks"
+          cp "dist/interviewmate.rb" "${TAP_DIR}/Casks/interviewmate.rb"
+          cd "${TAP_DIR}"
+          git config user.name "${TAP_OWNER}"
+          git config user.email "371684023+InterViewMate-agy@users.noreply.github.com"
+          git add Casks/interviewmate.rb
+          if git rev-parse --verify HEAD >/dev/null 2>&1 && git diff --cached --quiet; then
+            echo "Homebrew tap Cask already up to date for ${TAG}."
+            exit 0
+          fi
+          git commit -m "chore(cask): update interviewmate to ${TAG}"
+          git push origin HEAD:main

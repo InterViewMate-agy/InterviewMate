@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Architecture & Prompt Documentation
+    url: https://github.com/InterViewMate-agy/InterviewMate/tree/main/docs
+    about: Read architecture, stealth invariants, and prompt engineering docs before opening an issue.
+  - name: Releases & Install Guide
+    url: https://github.com/InterViewMate-agy/InterviewMate/releases
+    about: Check the latest macOS release and Homebrew / .pkg install instructions.

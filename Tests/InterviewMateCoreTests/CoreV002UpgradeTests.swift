@@ -682,7 +682,7 @@ final class CoreV002UpgradeTests: XCTestCase {
                 requestedFallbacks: nil,
                 enableFailover: true
             ),
-            ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
+            ["gemini-4-carbon", "gemini-4-neon", "gemini-4-helium", "gemini-4-hydrogen"]
         )
         // All legacy / invalid -> falls back to default ladder
         XCTAssertEqual(
@@ -691,7 +691,7 @@ final class CoreV002UpgradeTests: XCTestCase {
                 requestedFallbacks: ["gemini-3.8-flash", "gemini-4-argon"],
                 enableFailover: true
             ),
-            ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
+            ["gemini-4-carbon", "gemini-4-neon", "gemini-4-helium", "gemini-4-hydrogen"]
         )
     }
 

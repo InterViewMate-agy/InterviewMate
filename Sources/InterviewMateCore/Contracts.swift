@@ -75,6 +75,9 @@ public enum ThinkingLevel: String, Codable, Sendable, CaseIterable, Hashable {
         let normalized = GeminiModel.canonicalModelID(modelID).lowercased()
         let isGemini4Plus = GeminiModel.isSupportedGemini4OrNewer(normalized)
         let supportsXHigh = normalized.hasPrefix("gemini-4-hydrogen")
+            || normalized.hasPrefix("gemini-4-helium")
+            || normalized == "gemini-helium"
+            || normalized.hasPrefix("gemini-helium-")
             || normalized.hasPrefix("gemini-4-neon")
             || (GeminiModel.parsedMajorVersion(of: normalized) ?? 0) >= 5
 
@@ -182,41 +185,59 @@ public struct GeminiModel: Identifiable, Codable, Hashable, Sendable {
         return Int(digits)
     }
 
-    /// Strict Gemini 4+ policy: accepts only `gemini-<major>...` where `major >= 4`,
+    /// Strict Gemini 4+ policy: accepts `gemini-<major>...` where `major >= 4`
+    /// plus Google's live unversioned Gemini 4+ element alias (`gemini-helium`),
     /// excluding retired `gemini-4-argon` and all Gemini 1.x / 2.x / 3.x models.
     public static func isSupportedGemini4OrNewer(_ id: String) -> Bool {
         let normalized = canonicalModelID(id).lowercased()
         if normalized == "gemini-4-argon" || normalized.hasPrefix("gemini-4-argon-") {
             return false
         }
+        if normalized == "gemini-helium" || normalized.hasPrefix("gemini-helium-") {
+            return true
+        }
         guard let major = parsedMajorVersion(of: normalized) else { return false }
         return major >= 4
     }
 
-    /// Ordered Gemini 4+ Reasoner failover ladder from highest reasoning tier down to fast daily driver.
+    /// Ordered Gemini 4+ Reasoner failover ladder from highest reasoning tier down to fast daily drivers.
     public static let failoverLadder: [String] = [
         "gemini-4-carbon",
         "gemini-4-neon",
+        "gemini-4-helium",
         "gemini-4-hydrogen",
     ]
 
     /// Returns the ordered Gemini 4+ fallback model IDs to try if `modelID` hits quota/rate-limit/transient failure.
     public static func failoverChain(startingFrom modelID: String) -> [String] {
         let normalized = canonicalModelID(modelID).lowercased()
-        if let index = failoverLadder.firstIndex(of: normalized) {
+        let ladderKey = (normalized == "gemini-helium") ? "gemini-4-helium" : normalized
+        if let index = failoverLadder.firstIndex(of: ladderKey) {
             return Array(failoverLadder.dropFirst(index + 1))
         }
-        return ["gemini-4-neon", "gemini-4-hydrogen"].filter { $0 != normalized }
+        return ["gemini-4-neon", "gemini-4-helium", "gemini-4-hydrogen"].filter { $0 != ladderKey }
     }
 
     public static let curatedPresets: [GeminiModel] = [
         GeminiModel(
             id: "gemini-4-hydrogen",
             displayName: "Gemini 4 Hydrogen",
-            description: "Fast Gemini 4 daily driver with 1M unified context for rapid verbal & live Q&A (Free & Paid).",
+            description: "Fast Gemini 4 daily driver with 1M context for rapid verbal & live Q&A (Free & Paid).",
             tier: .fast,
             inputTokenLimit: 1_048_576,
-            outputTokenLimit: 1_048_576,
+            outputTokenLimit: 65_536,
+            supportedThinkingLevels: [.auto, .low, .medium, .high, .xhigh],
+            defaultThinkingLevel: .low,
+            isCuratedPreset: true,
+            supportsLiveAPI: false
+        ),
+        GeminiModel(
+            id: "gemini-4-helium",
+            displayName: "Gemini 4 Helium",
+            description: "High-velocity Gemini 4 model succeeding Hydrogen for fast coding & everyday Q&A (Free & Paid).",
+            tier: .fast,
+            inputTokenLimit: 1_048_576,
+            outputTokenLimit: 65_536,
             supportedThinkingLevels: [.auto, .low, .medium, .high, .xhigh],
             defaultThinkingLevel: .low,
             isCuratedPreset: true,
@@ -228,7 +249,7 @@ public struct GeminiModel: Identifiable, Codable, Hashable, Sendable {
             description: "Frontier Gemini 4 intelligence optimized for algorithms, coding, and screen analysis (Paid).",
             tier: .deepReasoning,
             inputTokenLimit: 1_048_576,
-            outputTokenLimit: 1_048_576,
+            outputTokenLimit: 65_536,
             supportedThinkingLevels: [.auto, .low, .medium, .high, .xhigh],
             defaultThinkingLevel: .medium,
             isCuratedPreset: true,
@@ -237,10 +258,10 @@ public struct GeminiModel: Identifiable, Codable, Hashable, Sendable {
         GeminiModel(
             id: "gemini-4-carbon",
             displayName: "Gemini 4 Carbon",
-            description: "Strongest deliberate Gemini 4 reasoning model for system design, research & hard coding (Paid).",
+            description: "Strongest deliberate Gemini 4 reasoning model for system design, research, quant & hard coding (Paid).",
             tier: .deepReasoning,
             inputTokenLimit: 1_048_576,
-            outputTokenLimit: 1_048_576,
+            outputTokenLimit: 32_768,
             supportedThinkingLevels: [.auto, .low, .medium, .high],
             defaultThinkingLevel: .medium,
             isCuratedPreset: true,
@@ -255,7 +276,7 @@ public struct GeminiModel: Identifiable, Codable, Hashable, Sendable {
             description: "Real-time bidirectional audio+vision Observer with proactive detection and non-blocking tools.",
             tier: .liveObserver,
             inputTokenLimit: 131_072,
-            outputTokenLimit: 8_192,
+            outputTokenLimit: 65_536,
             supportedThinkingLevels: [.auto],
             defaultThinkingLevel: .auto,
             isCuratedPreset: true,
@@ -268,15 +289,22 @@ public struct GeminiModel: Identifiable, Codable, Hashable, Sendable {
         if let existing = catalog.first(where: { $0.id == stripped }) {
             return existing
         }
+        let lower = stripped.lowercased()
+        let supportsXHigh = lower.hasPrefix("gemini-4-hydrogen")
+            || lower.hasPrefix("gemini-4-helium")
+            || lower == "gemini-helium"
+            || lower.hasPrefix("gemini-helium-")
+            || lower.hasPrefix("gemini-4-neon")
+            || (parsedMajorVersion(of: lower) ?? 0) >= 5
         return GeminiModel(
             id: stripped,
             displayName: stripped,
             description: "Custom or dynamically discovered Gemini model.",
-            tier: .custom,
-            supportedThinkingLevels: [.auto, .low, .medium, .high],
+            tier: lower.contains("helium") || lower.contains("hydrogen") ? .fast : .custom,
+            supportedThinkingLevels: supportsXHigh ? [.auto, .low, .medium, .high, .xhigh] : [.auto, .low, .medium, .high],
             defaultThinkingLevel: .auto,
             isCuratedPreset: false,
-            supportsLiveAPI: stripped.contains("live")
+            supportsLiveAPI: lower.contains("live")
         )
     }
 }

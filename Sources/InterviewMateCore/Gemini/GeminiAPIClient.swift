@@ -564,6 +564,13 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
             }
         }
 
+        // `models/gemini-helium` is Google's unversioned alias for `models/gemini-4-helium`.
+        // When both appear in `/v1beta/models`, keep `gemini-4-helium` as the single catalog row
+        // to avoid duplicate entries while still surfacing `gemini-helium` if `gemini-4-helium` is absent.
+        if discoveredReasonersByID["gemini-4-helium"] != nil {
+            discoveredReasonersByID.removeValue(forKey: "gemini-helium")
+        }
+
         // 1. Curated Reasoner presets in curated order, enriched with live API token limits if present.
         var mergedReasoners: [GeminiModel] = []
         var usedReasonerIDs: Set<String> = []
@@ -655,24 +662,30 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
     private static func makeDiscoveredReasonerModel(id: String, item: APIModelItem) -> GeminiModel {
         let lower = id.lowercased()
         let majorVersion = GeminiModel.parsedMajorVersion(of: lower) ?? 0
+        let isHeliumAlias = lower == "gemini-helium" || lower.hasPrefix("gemini-helium-")
+        let supportsThinking = item.thinking ?? true
         let supportedThinkingLevels: [ThinkingLevel]
         let defaultThinking: ThinkingLevel
         let tier: ModelTier
 
-        if lower.hasPrefix("gemini-4-hydrogen") || lower.hasPrefix("gemini-4-neon") || majorVersion >= 5 {
-            supportedThinkingLevels = [.auto, .low, .medium, .high, .xhigh]
-            defaultThinking = .low
+        if lower.hasPrefix("gemini-4-hydrogen")
+            || lower.hasPrefix("gemini-4-helium")
+            || isHeliumAlias
+            || lower.hasPrefix("gemini-4-neon")
+            || majorVersion >= 5 {
+            supportedThinkingLevels = supportsThinking ? [.auto, .low, .medium, .high, .xhigh] : [.auto]
+            defaultThinking = supportsThinking ? .low : .auto
             if lower.contains("neon") || lower.contains("carbon") || lower.contains("pro") || lower.contains("ultra") {
                 tier = .deepReasoning
             } else if lower.contains("flash-lite") {
                 tier = .ultraFast
-            } else if lower.contains("hydrogen") || lower.contains("flash") {
+            } else if lower.contains("hydrogen") || lower.contains("helium") || lower.contains("flash") {
                 tier = .fast
             } else {
                 tier = .balanced
             }
         } else if majorVersion >= 4 {
-            supportedThinkingLevels = [.auto, .low, .medium, .high]
+            supportedThinkingLevels = supportsThinking ? [.auto, .low, .medium, .high] : [.auto]
             defaultThinking = .auto
             if lower.contains("carbon") || lower.contains("pro") || lower.contains("ultra") {
                 tier = .deepReasoning
@@ -1080,6 +1093,7 @@ struct APIModelItem: Decodable {
     let inputTokenLimit: Int?
     let outputTokenLimit: Int?
     let supportedGenerationMethods: [String]?
+    let thinking: Bool?
 }
 
 private struct APIErrorEnvelope: Decodable {

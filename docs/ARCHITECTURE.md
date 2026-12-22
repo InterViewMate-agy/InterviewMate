@@ -6,7 +6,7 @@ InterviewMate is a native macOS (14.0+, built with Swift 6) real-time interview 
 2. **Avoid the macOS Purple Screen-Capture Menu Bar Indicator by Default**: System audio uses macOS 14.2+ CoreAudio Process Taps (`AudioHardwareCreateProcessTap` + `CATapDescription`), completely avoiding a persistent `SCStream`. Screen vision is **dynamically event-driven** by default (`VisionTriggerMode.dynamicOnDemand`), firing a single-shot `SCScreenshotManager.captureImage` only when the Observer explicitly calls `inspect_screen(reason)` or `delegate_to_reasoner(needs_screen_snapshot: true)`, or when the user presses `⌥⇧S`.
 3. **Two-Tier Selectable Gemini 4+ Architecture (+ Classic Local Speech Fallback)**:
    - **Tier 1 — Silent Live Observer (`gemini-4-live`)**: Persistent Gemini Live API WebSocket (`v1beta` `BidiGenerateContent`) streaming 16kHz PCM audio + event-driven/diff-gated JPEG frames + optional zero-indicator clipboard/active-window context. Runs completely silently (`responseModalities: ["AUDIO"]` with audio output discarded, `proactiveAudio` / `proactiveVideo`, `inputAudioTranscription`, `contextWindowCompression.slidingWindow`, `sessionResumption` + `goAway` zero-gap reconnect). Emits three `NON_BLOCKING` tools: `inspect_screen(reason)`, `delegate_to_reasoner(...)`, and (in `v0.0.3` Ambient Mode) `emit_ambient_whisper(...)`, all acknowledged immediately with `scheduling: "SILENT"`.
-   - **Tier 2 — Selectable Reasoner (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, or any dynamically listed Gemini 4+ `/v1beta/models` entry)**: Native `URLSession` SSE streaming (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`, `x-goog-api-key` header) generating concise, structured interview answers directly onto the stealth HUD with optional high-res screen JPEG or rolling WAV audio attachments.
+   - **Tier 2 — Selectable Reasoner (`gemini-4-hydrogen`, `gemini-4-helium` / `gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, or any dynamically listed Gemini 4+/5+ `/v1beta/models` entry)**: Native `URLSession` SSE streaming (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`, `x-goog-api-key` header) generating concise, structured interview answers directly onto the stealth HUD with optional high-res screen JPEG or rolling WAV audio attachments.
    - **Classic Local Speech Fallback (`AssistantPipelineMode.classicLocalSpeech`)**: Local macOS `SFSpeechRecognizer` (with 50s rolling rotation before Apple's 60s task limit) + manual hotkey triggers (`⌥⇧A`, `⌥⇧S`) for zero Live WebSocket cost.
 
 ---
@@ -99,14 +99,16 @@ All ambient stages live strictly inside the **single** `StealthPanel` (`windowCo
   - `GET /v1beta/models?pageSize=100` — dynamically populates selectable Reasoner (`generateContent`) and Live Observer (`bidiGenerateContent`) catalogs.
   - `POST /v1beta/models/{modelId}:streamGenerateContent?alt=sse` — low-latency token streaming via `URLSession.bytes(for:)`.
   - `POST /v1beta/models/{modelId}:generateContent` — unary fallback.
-- **Curated Presets (Gemini 4+ Only — `v0.0.2`)**:
-  - `GeminiModel.isSupportedGemini4OrNewer(_:)` strictly enforces `major >= 4` (excluding retired `gemini-4-argon` and dropping all Gemini 1.x / 2.x / 3.x models). Legacy persisted `gemini-3.*` settings auto-migrate in `AppSettings.init(from:)`.
-  - `gemini-4-hydrogen` *(Fast Daily Driver default — supports `LOW`, `MEDIUM`, `HIGH`, `XHIGH`; legacy `.minimal` maps safely to `LOW`)*
-  - `gemini-4-neon` *(Frontier Coding & Screen default — supports `LOW`, `MEDIUM`, `HIGH`, `XHIGH`)*
-  - `gemini-4-carbon` *(Deepest Deliberate Reasoning — supports `LOW`, `MEDIUM`, `HIGH`)*
-  - Live Observer: `gemini-4-live`
+- **Curated Presets (Gemini 4+ Only — `v0.0.4` Live-Verified)**:
+  - `GeminiModel.isSupportedGemini4OrNewer(_:)` strictly enforces `major >= 4` plus Google's live unversioned `gemini-helium` alias (excluding retired `gemini-4-argon` and dropping all Gemini 1.x / 2.x / 3.x models). Legacy persisted `gemini-3.*` settings auto-migrate in `AppSettings.init(from:)`.
+  - `gemini-4-hydrogen` *(Fast Daily Driver — `1M in / 64k out`, supports `LOW`, `MEDIUM`, `HIGH`, `XHIGH`; legacy `.minimal` maps safely to `LOW`)*
+  - `gemini-4-helium` *(High-Velocity Everyday & Coding successor — `1M in / 64k out`, supports `LOW`, `MEDIUM`, `HIGH`, `XHIGH`; deduplicated against unversioned `gemini-helium` alias when both appear in `/v1beta/models`)*
+  - `gemini-4-neon` *(Frontier Coding & Screen default — `1M in / 64k out`, supports `LOW`, `MEDIUM`, `HIGH`, `XHIGH`)*
+  - `gemini-4-carbon` *(Deepest Deliberate Reasoning — `1M in / 32k out`, supports `LOW`, `MEDIUM`, `HIGH`)*
+  - Live Observer: `gemini-4-live` (`131k in / 64k out`)
+  - Plus automatic dynamic discovery of any newly released Gemini 4+/5+ models served by `GET /v1beta/models` (respecting `thinking: false` when reported).
 - **Explicit Fallback Model Chain & Mode-Aware Routing**:
-  - `AppSettings.fallbackModelChain` (default `["gemini-4-neon", "gemini-4-hydrogen"]`) and `GeminiRequest.fallbackModelIDs` allow users to configure the exact pre-first-token failover order in Maintenance Mode before entering locked Interview Mode (`GeminiModel.failoverLadder`: `gemini-4-carbon` → `gemini-4-neon` → `gemini-4-hydrogen`).
+  - `AppSettings.fallbackModelChain` (default `["gemini-4-neon", "gemini-4-hydrogen"]`) and `GeminiRequest.fallbackModelIDs` allow users to configure the exact pre-first-token failover order in Maintenance Mode before entering locked Interview Mode (`GeminiModel.failoverLadder`: `gemini-4-carbon` → `gemini-4-neon` → `gemini-4-helium` → `gemini-4-hydrogen`).
 - **Two Strictly Separated Operating Modes (`AppOperatingMode`)**:
   - **`.maintenance` (Standard Visible macOS Window via `MaintenanceWindowControlling`)**: Full workspace for API key management, fallback model chain configuration, specialized Interview Preset selection & overrides, Global/Local Memory, Context Document Library (`ContextDocumentKind`: `.cvResume`, `.researchDeck`, `.projectBrief`, `.architectureDoc`, `.notes` with SHA-256 update/replace detection and diff-aware promotion candidates), Prep Sessions, and Post-Interview Review.
   - **`.interview` (Locked Zero-Footprint Stealth HUD)**: Zero-leak `StealthPanel` (`sharingType = .none`, `.transient`, `hasShadow = false`, `.accessory`, zero Dock/Menu Bar) where API keys, settings, memory editing, and file uploads are strictly locked out; returning to Maintenance Mode requires an accident-proof guarded exit confirmation.
@@ -183,19 +185,22 @@ All ambient stages live strictly inside the **single** `StealthPanel` (`windowCo
 
 ---
 
-## Build, `.pkg` Packaging & Verification CLI
+## Build, `.pkg` / Homebrew Packaging & Verification CLI
 
 ### Build & Package from Source
 
 ```bash
-# Run full unit test suite (163 tests: Core 72 + Platform 56 + App 35)
+# Run full unit test suite (164 tests: Core 73 + Platform 56 + App 35)
 swift test
 
 # Stage, clear extended attributes, inside-out codesign in /tmp, and atomically swap build/InterviewMate.app
 ./Scripts/bundle_app.sh release
 
-# Build verified, non-relocatable macOS arm64 distribution installer -> dist/InterviewMate-v0.0.3-macos-arm64.pkg
+# Build verified, non-relocatable macOS arm64 distribution installer -> dist/InterviewMate-v0.0.4-macos-arm64.pkg
 ./Scripts/package_pkg.sh --skip-build
+
+# Render Homebrew Cask definition from release zip SHA-256
+./Scripts/render_homebrew_cask.sh --version 0.0.4 --sha256 <zip-sha256> --output dist/interviewmate.rb
 ```
 
 Optional signing environment variables:
@@ -220,28 +225,35 @@ build/InterviewMate.app/Contents/MacOS/InterviewMate --render-preview /tmp/previ
 
 ```text
 Package.swift
+LICENSE                     # MIT License
+CONTRIBUTING.md             # Contributor setup, testing, and stealth/Gemini 4+ PR checklist
 CHANGELOG.md
-.github/workflows/
-  release.yml               # Tag-triggered macOS arm64 release (.pkg + .zip + SHA256SUMS.txt)
-  pages.yml                 # GitHub Pages deployment for site/
+.github/
+  PULL_REQUEST_TEMPLATE.md
+  ISSUE_TEMPLATE/           # Structured Bug Report & Feature Request issue forms
+  workflows/
+    ci.yml                  # PR & main CI on macos-15 (swift test, Release .app, scripts & cask check)
+    release.yml             # Tag-triggered macOS arm64 release (.pkg + .zip + SHA256SUMS + Homebrew Cask)
+    pages.yml               # GitHub Pages deployment for site/
 docs/
   ARCHITECTURE.md
   PROMPTS.md
   MEMORY_DESIGN.md
-site/                       # Static editorial showcase webpage & @2x rendered v0.0.3 assets
+site/                       # Static editorial showcase webpage & @2x rendered assets
 Resources/
   AppIcon.icns              # Continuous-squircle frosted-prism macOS app icon
-  Info.plist                # CFBundleShortVersionString 0.0.3, CFBundleIconFile=AppIcon, LSUIElement=true
+  Info.plist                # CFBundleShortVersionString 0.0.4, CFBundleIconFile=AppIcon, LSUIElement=true
 Scripts/
   bundle_app.sh             # /tmp staging, xattr cleanup, inside-out codesign, atomic .app swap
   package_pkg.sh            # Non-relocatable arm64 macOS 14+ distribution .pkg builder & verifier
+  render_homebrew_cask.sh   # Reproducible Homebrew Cask generator (`interviewmate.rb`)
 Sources/
   InterviewMateCore/
   InterviewMatePlatform/
   InterviewMateUI/
   InterviewMateApp/
 Tests/
-  InterviewMateCoreTests/     # 72 tests
+  InterviewMateCoreTests/     # 73 tests
   InterviewMatePlatformTests/ # 56 tests
-  InterviewMateAppTests/      # 35 tests (163 total)
+  InterviewMateAppTests/      # 35 tests (164 total)
 ```

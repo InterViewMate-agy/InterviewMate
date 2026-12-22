@@ -2,6 +2,23 @@
 
 All notable changes to InterviewMate are documented in this file.
 
+## [v0.0.4] — 2026-12-21
+
+Homebrew distribution, full live Gemini 4+ model selection (including `gemini-4-helium`), MIT open-source licensing, and GitHub contribution workflow.
+
+### Homebrew Cask Support (`brew install`)
+- **One-Command Install**: Published Homebrew Cask support via `InterViewMate-agy/homebrew-tap` (`brew install --cask InterViewMate-agy/tap/interviewmate && xattr -dr com.apple.quarantine /Applications/InterviewMate.app`) with automatic SHA-256 verification, `macos >= :sonoma` / `arch: :arm64` guards, clean `/Applications/InterviewMate.app` installation (no `sudo` required), and `zap` uninstall paths.
+- **Reproducible Cask Generation**: Added `Scripts/render_homebrew_cask.sh` and wired `.github/workflows/release.yml` to generate, syntax-check (`ruby -c`), upload `interviewmate.rb` as a GitHub Actions workflow artifact, and optionally sync `InterViewMate-agy/homebrew-tap` when `HOMEBREW_TAP_TOKEN` is configured.
+
+### Complete Live Gemini 4+ Model Catalog & Selection
+- **Verified Live Gemini API Models**: Audited `generativelanguage.googleapis.com/v1beta/models` and added **`gemini-4-helium`** (`Gemini 4 Helium`, `1M -> 64k`, `LOW`/`MEDIUM`/`HIGH`/`XHIGH` thinking) as a first-class curated Gemini 4+ model alongside `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, and `gemini-4-live` (keeping retired `gemini-4-argon` blocked).
+- **Alias & Dynamic Discovery Support**: Recognized Google's live unversioned `gemini-helium` alias cleanly (deduplicating against `gemini-4-helium` when both appear in `/v1beta/models`, while surfacing `gemini-helium` if `gemini-4-helium` is absent), calibrated live output token limits (`64k` on Hydrogen/Helium/Neon/Live, `32k` on Carbon), and respected `thinking: false` on dynamically discovered future Gemini 4+/5+ models.
+- **Upgraded Models & Fallback UI**: Auto-syncs live Gemini 4+ models from the Gemini API (`/v1beta/models`) when opening Maintenance Studio → Models & Fallback, displays exact canonical model IDs, token windows (`1M in / 64k out`), and `API` badges on dynamically discovered models, and switches the Fallback Chain quick-add chips into a scrollable bar so any number of discovered models remain accessible without clipping.
+
+### MIT License & GitHub Contribution Workflow
+- **MIT License**: Licensed the project under the standard [MIT License](LICENSE).
+- **GitHub Contribution Workflow**: Added [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`macos-15` PR & `main` CI running `swift test`, Release `.app` bundle + `codesign`, shell/JS validation, and Homebrew Cask rendering), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md), and structured GitHub Issue Forms under `.github/ISSUE_TEMPLATE/`.
+
 ## [v0.0.3] — 2026-12-21
 
 Ambient Presence, Frontier ML & Quant Preambles release (`InterviewMate-v0.0.3-macos-arm64.pkg` + `.zip`), transforming Locked Interview Mode into a calm, webcam-aligned, progressive stealth surface.

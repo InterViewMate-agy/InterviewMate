@@ -1,9 +1,9 @@
-# InterviewMate Prompt Engineering Architecture (`v0.0.3`)
+# InterviewMate Prompt Engineering Architecture (`v0.0.4`)
 
 InterviewMate splits live interview assistance across two specialized **Gemini 4+** models, each governed by a dedicated, preset-aware system prompt constructed in [PromptBuilder.swift](../Sources/InterviewMateCore/Prompting/PromptBuilder.swift):
 
 1. **Tier-1 Silent Live Observer (`gemini-4-live` or newer `bidiGenerateContent` models)**: Continuous low-latency audio/vision sentinel over Gemini Live WebSockets (`BidiGenerateContent`). Its sole job is silent turn detection, anti-spam filtering, dynamic visual capture triggering (`inspect_screen`), proactive ambient micro-cues (`emit_ambient_whisper`), and high-signal question routing (`delegate_to_reasoner`), tailored by the active preset's `observerFocusHint`.
-2. **Tier-2 Selectable Reasoner (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, or newer Gemini 4+/5+ models)**: High-precision SSE-streaming answer generator tuned for Ambient Whisper-First delivery (`extractLeadWhisper`) and 0.5-second glanceability on a locked stealth HUD, immediate spoken openers, conversation continuity, strict untrusted-data XML delimiter boundaries, preset-specific rubrics, and explicit user-configured failover chains.
+2. **Tier-2 Selectable Reasoner (`gemini-4-hydrogen`, `gemini-4-helium` / `gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, or any dynamically discovered Gemini 4+/5+ model from `/v1beta/models`)**: High-precision SSE-streaming answer generator tuned for Ambient Whisper-First delivery (`extractLeadWhisper`) and 0.5-second glanceability on a locked stealth HUD, immediate spoken openers, conversation continuity, strict untrusted-data XML delimiter boundaries, preset-specific rubrics, and explicit user-configured failover chains.
 
 > **Strict Gemini 4+ Policy**: Legacy Gemini 1.x / 2.x / 3.x models (`gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-3.8-live`) and retired `gemini-4-argon` are rejected across model discovery, REST requests, Live WebSockets, and failover chains.
 
@@ -60,7 +60,7 @@ Every Tier-2 prompt is engineered for immediate verbal delivery and zero cogniti
 - **Anti-Fabrication Grounding (When `usesGlobalMemory == true`)**: Grounds behavioral/research/project claims strictly in `GlobalMemory` cards, uploaded context documents, and CV — using explicit `[your project]` / `[your metric]` placeholders only when unmatched. When `usesGlobalMemory == false` (LeetCode and Quant), CV/resume/Global Memory is omitted entirely from both `MemoryBudgeter` and `PromptBuilder` (while `.quant` retains `usesPrepBrief == true` so formula/firm prep sessions remain active).
 - **Model-Tier Calibration (`ModelTier`)**:
   - `.deepReasoning` (`gemini-4-neon`, `gemini-4-carbon`): Keeps scratchpad derivation and dry runs inside internal thinking tokens so visible HUD output stays clean and concise.
-  - `.fast` / `.balanced` (`gemini-4-hydrogen`): Balances immediate `**Lead:**` streaming with full engineering precision.
+  - `.fast` / `.balanced` (`gemini-4-hydrogen`, `gemini-4-helium`): Balances immediate `**Lead:**` streaming with full engineering precision.
   - `.ultraFast`: Bounds visible prose tightly (~120–200 words outside code blocks) for maximum signal density.
 
 ---

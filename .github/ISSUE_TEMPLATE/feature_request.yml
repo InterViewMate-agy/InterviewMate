@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a new preset, Gemini model enhancement, or workflow improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe the interview workflow or limitation this would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, UI, or prompt/preset changes you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: stealth_notes
+    attributes:
+      label: Stealth / UX considerations (optional)
+      description: Any thoughts on preserving zero screen-share footprint and calm Interview Mode ergonomics.

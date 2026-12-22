@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <code>macOS 14.0+</code> · <code>Apple Silicon (arm64)</code> · <code>Gemini 4+</code> · <code>Zero Screen-Share / Menu Bar / Dock Footprint</code>
+  <code>macOS 14.0+</code> · <code>Apple Silicon (arm64)</code> · <code>Gemini 4+</code> · <code>MIT License</code> · <code>Zero Screen-Share / Menu Bar / Dock Footprint</code>
 </p>
 
 ---
@@ -69,19 +69,30 @@ Expands seamlessly when an answer includes code, diffs, or deeper trade-offs —
 
 ---
 
-## Install (`v0.0.3`)
+## Install (`v0.0.4`)
 
-Requires **macOS 14.0+** (`14.2+` recommended), **Apple Silicon**, and a **Google Gemini 4+ API key**.
+Requires **macOS 14.0+** (`14.2+` recommended), **Apple Silicon**, and a **Google Gemini 4+ API key** (supports `gemini-4-hydrogen`, `gemini-4-helium`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-live`, and live `/v1beta/models` discovery).
 
-Download **`InterviewMate-v0.0.3-macos-arm64.pkg`** from [GitHub Releases](https://github.com/InterViewMate-agy/InterviewMate/releases/latest) to install into `/Applications/InterviewMate.app`:
+### Homebrew (Recommended)
 
 ```bash
-sudo installer -pkg InterviewMate-v0.0.3-macos-arm64.pkg -target /
+brew install --cask InterViewMate-agy/tap/interviewmate
+xattr -dr com.apple.quarantine /Applications/InterviewMate.app
+```
+
+*(Upgrade anytime with `brew upgrade --cask interviewmate`.)*
+
+### macOS Installer (`.pkg`)
+
+Alternatively, download **`InterviewMate-v0.0.4-macos-arm64.pkg`** from [GitHub Releases](https://github.com/InterViewMate-agy/InterviewMate/releases/latest) to install into `/Applications/InterviewMate.app`:
+
+```bash
+sudo installer -pkg InterviewMate-v0.0.4-macos-arm64.pkg -target /
 sudo xattr -dr com.apple.quarantine /Applications/InterviewMate.app
 open /Applications/InterviewMate.app
 ```
 
-*(Prefer the GUI installer? Clear quarantine on the downloaded `.pkg` first with `xattr -d com.apple.quarantine InterviewMate-v0.0.3-macos-arm64.pkg && open InterviewMate-v0.0.3-macos-arm64.pkg` — or approve via **System Settings → Privacy & Security → Open Anyway**. A portable `.zip` archive is also published on Releases.)*
+*(Prefer the GUI installer? Clear quarantine on the downloaded `.pkg` first with `xattr -d com.apple.quarantine InterviewMate-v0.0.4-macos-arm64.pkg && open InterviewMate-v0.0.4-macos-arm64.pkg` — or approve via **System Settings → Privacy & Security → Open Anyway**. A portable `.zip` archive is also published on Releases.)*
 
 ### Essential Shortcuts
 
@@ -105,4 +116,11 @@ All technical architecture, prompt engineering, memory internals, build instruct
 - **[Architecture, Stealth & Build Guide](docs/ARCHITECTURE.md)** — WindowServer exclusion, CoreAudio Process Tap, Ambient morphing, Gemini 4+ protocol, multi-display routing, source builds, `.pkg` packaging, and QA CLI tools.
 - **[Prompt Engineering & Frontier ML Preambles](docs/PROMPTS.md)** — Tier-1 Observer & Tier-2 Reasoner rubrics, preset calibration, and prompt-injection boundaries.
 - **[Memory System Design](docs/MEMORY_DESIGN.md)** — Local-first Global + Local Memory, Context Document Library, token budgeting, and human-confirmed promotions.
+- **[Contributing Guide](CONTRIBUTING.md)** — Local build/test/E2E/stealth checklist, PR workflow, and CI invariants.
 - **[Changelog](CHANGELOG.md)** — Release history.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

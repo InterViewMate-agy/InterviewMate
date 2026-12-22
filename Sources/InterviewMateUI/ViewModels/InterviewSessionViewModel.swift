@@ -209,6 +209,8 @@ public final class InterviewSessionViewModel {
     public var availableReasonerModels: [GeminiModel] = GeminiModel.curatedPresets
     public var availableLiveModels: [GeminiModel] = GeminiModel.curatedLivePresets
     public var isRefreshingModels: Bool = false
+    public private(set) var hasSyncedLiveModels: Bool = false
+    private var modelSyncEpoch: UInt64 = 0
     public var modelRefreshStatus: String?
     public var customReasonerModelID: String = ""
     public var customScreenModelID: String = ""
@@ -3128,10 +3130,25 @@ public final class InterviewSessionViewModel {
         }
     }
 
+    private func resetLiveModelCatalogForNewCredentials() {
+        modelSyncEpoch &+= 1
+        hasSyncedLiveModels = false
+        availableReasonerModels = GeminiModel.curatedPresets
+        availableLiveModels = GeminiModel.curatedLivePresets
+    }
+
+    private func effectiveThinkingLevel(for model: GeminiModel) -> ThinkingLevel {
+        if model.supportedThinkingLevels.contains(settings.thinkingLevel) {
+            return settings.thinkingLevel
+        }
+        return model.defaultThinkingLevel
+    }
+
     public func selectAPIBackend(_ backend: APIBackend) {
         guard operatingMode == .maintenance else { return }
         guard settings.apiBackend != backend else { return }
         settings.apiBackend = backend
+        resetLiveModelCatalogForNewCredentials()
         persistSettings(debounced: false)
     }
 
@@ -3169,6 +3186,7 @@ public final class InterviewSessionViewModel {
                 cachedStoredAPIKey = nil
                 apiKeyInput = ""
                 reloadAPIKeyStatus()
+                resetLiveModelCatalogForNewCredentials()
                 apiStatusIsError = false
                 apiStatusMessage = isUsingEnvAPIKey
                     ? "Cleared saved key. Using GEMINI_API_KEY from environment."
@@ -3179,6 +3197,7 @@ public final class InterviewSessionViewModel {
                 apiKeyInput = trimmed
                 hasStoredAPIKey = true
                 isUsingEnvAPIKey = false
+                resetLiveModelCatalogForNewCredentials()
                 apiStatusIsError = false
                 apiStatusMessage = "API key saved securely."
             }
@@ -3208,15 +3227,20 @@ public final class InterviewSessionViewModel {
         defer { isTestingAPI = false }
 
         let start = Date()
+        let syncEpoch = modelSyncEpoch
+        let requestedBackend = settings.apiBackend
         do {
-            let models = try await core.geminiClient.listModels(apiKey: key, backend: settings.apiBackend)
-            guard operatingMode == .maintenance else { return }
+            let models = try await core.geminiClient.listModels(apiKey: key, backend: requestedBackend)
+            guard operatingMode == .maintenance,
+                  modelSyncEpoch == syncEpoch,
+                  settings.apiBackend == requestedBackend,
+                  effectiveAPIKey == key else { return }
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
             applyDiscoveredModels(models)
             apiStatusIsError = false
             apiStatusMessage = "Connected (\(elapsedMs) ms) — \(availableReasonerModels.count) Gemini 4+ reasoning & \(availableLiveModels.count) live models."
         } catch {
-            if operatingMode == .maintenance {
+            if operatingMode == .maintenance && modelSyncEpoch == syncEpoch {
                 apiStatusIsError = true
                 apiStatusMessage = error.localizedDescription
             }
@@ -3239,21 +3263,27 @@ public final class InterviewSessionViewModel {
         }
         defer { isRefreshingModels = false }
 
+        let syncEpoch = modelSyncEpoch
+        let requestedBackend = settings.apiBackend
         do {
-            let discovered = try await core.geminiClient.listModels(apiKey: key, backend: settings.apiBackend)
-            guard operatingMode == .maintenance else { return }
+            let discovered = try await core.geminiClient.listModels(apiKey: key, backend: requestedBackend)
+            guard operatingMode == .maintenance,
+                  modelSyncEpoch == syncEpoch,
+                  settings.apiBackend == requestedBackend,
+                  effectiveAPIKey == key else { return }
             applyDiscoveredModels(discovered)
             if !silent {
                 modelRefreshStatus = "Synced \(availableReasonerModels.count) Gemini 4+ reasoning + \(availableLiveModels.count) live models."
             }
         } catch {
-            if operatingMode == .maintenance && !silent {
+            if operatingMode == .maintenance && modelSyncEpoch == syncEpoch && !silent {
                 modelRefreshStatus = "Refresh failed: \(error.localizedDescription)"
             }
         }
     }
 
     private func applyDiscoveredModels(_ discovered: [GeminiModel]) {
+        hasSyncedLiveModels = true
         let supported = discovered.filter { GeminiModel.isSupportedGemini4OrNewer($0.id) }
         let fetchedReasoners = supported.filter { !$0.supportsLiveAPI }
         let fetchedLive = supported.filter { $0.supportsLiveAPI }
@@ -3266,6 +3296,7 @@ public final class InterviewSessionViewModel {
             curated: GeminiModel.curatedLivePresets,
             discovered: fetchedLive
         )
+        clampThinkingLevelToActiveModel()
     }
 
     private func mergeModelCatalog(curated: [GeminiModel], discovered: [GeminiModel]) -> [GeminiModel] {
@@ -3863,7 +3894,7 @@ public final class InterviewSessionViewModel {
             transcript: transcriptSegments,
             context: promptContext,
             model: model,
-            thinkingLevel: settings.thinkingLevel,
+            thinkingLevel: effectiveThinkingLevel(for: model),
             includeThoughts: settings.includeThoughts,
             temperature: settings.temperature,
             screenJPEG: screenJPEG,
@@ -3934,7 +3965,7 @@ public final class InterviewSessionViewModel {
             transcript: transcriptSegments,
             context: promptContext,
             model: model,
-            thinkingLevel: settings.thinkingLevel,
+            thinkingLevel: effectiveThinkingLevel(for: model),
             includeThoughts: settings.includeThoughts,
             temperature: settings.temperature,
             screenJPEGs: stagedJPEGs,
@@ -4021,7 +4052,7 @@ public final class InterviewSessionViewModel {
             transcript: transcriptSegments,
             context: screenContext,
             model: model,
-            thinkingLevel: settings.thinkingLevel,
+            thinkingLevel: effectiveThinkingLevel(for: model),
             includeThoughts: settings.includeThoughts,
             temperature: settings.temperature,
             screenJPEGs: screenJPEGs,
@@ -4116,7 +4147,7 @@ public final class InterviewSessionViewModel {
             transcript: transcriptSegments,
             context: promptContext,
             model: model,
-            thinkingLevel: settings.thinkingLevel,
+            thinkingLevel: effectiveThinkingLevel(for: model),
             includeThoughts: settings.includeThoughts,
             temperature: settings.temperature,
             clipboard: clipboard,
@@ -4181,7 +4212,7 @@ public final class InterviewSessionViewModel {
             transcript: transcriptSegments,
             context: promptContext,
             model: model,
-            thinkingLevel: settings.thinkingLevel,
+            thinkingLevel: effectiveThinkingLevel(for: model),
             includeThoughts: settings.includeThoughts,
             temperature: settings.temperature,
             screenJPEGs: [],
@@ -4285,7 +4316,7 @@ public final class InterviewSessionViewModel {
             transcript: transcriptSegments,
             context: promptContext,
             model: model,
-            thinkingLevel: settings.thinkingLevel,
+            thinkingLevel: effectiveThinkingLevel(for: model),
             includeThoughts: settings.includeThoughts,
             temperature: settings.temperature,
             screenJPEGs: stagedJPEGs,

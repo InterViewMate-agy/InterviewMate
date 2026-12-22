@@ -166,6 +166,13 @@ final class GeminiAPIClientTests: XCTestCase {
         // Unknown non-gemini custom model -> resolvedAPILevel is nil -> omit thinkingConfig completely
         XCTAssertNil(try decodedThinkingConfig(modelID: "custom-model-v1", level: .low))
 
+        XCTAssertTrue(GeminiModel.isSupportedGemini4OrNewer("gemini-4-helium"))
+        XCTAssertTrue(GeminiModel.isSupportedGemini4OrNewer("gemini-helium"))
+        XCTAssertEqual(GeminiModel.failoverChain(startingFrom: "gemini-helium"), ["gemini-4-hydrogen"])
+        XCTAssertEqual(ThinkingLevel.xhigh.resolvedAPILevel(for: "gemini-4-helium"), "XHIGH")
+        XCTAssertEqual(ThinkingLevel.xhigh.resolvedAPILevel(for: "gemini-helium"), "XHIGH")
+        XCTAssertEqual(ThinkingLevel.xhigh.resolvedAPILevel(for: "gemini-4-carbon"), "HIGH")
+
         // Legacy Gemini 3.x and retired gemini-4-argon MUST be rejected cleanly
         for unsupported in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash", "gemini-4-argon"] {
             XCTAssertThrowsError(try decodedThinkingConfig(modelID: unsupported, level: .low)) { error in
@@ -384,6 +391,22 @@ final class GeminiAPIClientTests: XCTestCase {
                       "supportedGenerationMethods": ["generateContent"]
                     },
                     {
+                      "name": "models/gemini-4-helium",
+                      "displayName": "Gemini 4 Helium",
+                      "inputTokenLimit": 1048576,
+                      "outputTokenLimit": 65536,
+                      "thinking": true,
+                      "supportedGenerationMethods": ["generateContent", "countTokens"]
+                    },
+                    {
+                      "name": "models/gemini-helium",
+                      "displayName": "Gemini Helium",
+                      "inputTokenLimit": 1048576,
+                      "outputTokenLimit": 65536,
+                      "thinking": true,
+                      "supportedGenerationMethods": ["generateContent", "countTokens"]
+                    },
+                    {
                       "name": "models/gemini-4-argon",
                       "supportedGenerationMethods": ["generateContent"]
                     },
@@ -433,6 +456,13 @@ final class GeminiAPIClientTests: XCTestCase {
         XCTAssertEqual(hydrogen.displayName, "Gemini 4 Hydrogen")
         XCTAssertEqual(hydrogen.inputTokenLimit, 2_000_000)
         XCTAssertTrue(hydrogen.isCuratedPreset)
+
+        // Curated Gemini 4 Helium included and duplicate unversioned gemini-helium alias deduplicated
+        let helium = try XCTUnwrap(reasoners.first(where: { $0.id == "gemini-4-helium" }))
+        XCTAssertEqual(helium.displayName, "Gemini 4 Helium")
+        XCTAssertEqual(helium.outputTokenLimit, 65_536)
+        XCTAssertTrue(helium.supportedThinkingLevels.contains(.xhigh))
+        XCTAssertFalse(reasoners.contains(where: { $0.id == "gemini-helium" }))
 
         // Newly discovered valid Gemini 4+/5+ Reasoners surfaced
         let discoveredReasoner = try XCTUnwrap(reasoners.first(where: { $0.id == "gemini-4.5-pro-preview" }))
@@ -488,7 +518,7 @@ final class GeminiAPIClientTests: XCTestCase {
                 return .chunks(response, [errBody])
             }
 
-            // Fallback model gemini-4-hydrogen succeeds and omits modelVersion in JSON
+            // Fallback model gemini-4-helium succeeds and omits modelVersion in JSON
             let okBody = Data("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"**Lead:** Fallback succeeded.\"}]},\"finishReason\":\"STOP\"}]}\n\n".utf8)
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
             return .chunks(response, [okBody])
@@ -508,14 +538,14 @@ final class GeminiAPIClientTests: XCTestCase {
 
         XCTAssertEqual(chunks.count, 1)
         XCTAssertEqual(chunks[0].textDelta, "**Lead:** Fallback succeeded.")
-        XCTAssertEqual(chunks[0].modelVersion, "gemini-4-hydrogen")
+        XCTAssertEqual(chunks[0].modelVersion, "gemini-4-helium")
 
         let calls = recorder.snapshot()
         XCTAssertEqual(calls.count, 2)
         XCTAssertTrue(calls[0].url.contains("/models/gemini-4-neon:streamGenerateContent"))
-        XCTAssertTrue(calls[1].url.contains("/models/gemini-4-hydrogen:streamGenerateContent"))
+        XCTAssertTrue(calls[1].url.contains("/models/gemini-4-helium:streamGenerateContent"))
 
-        // Verify fallback request preserved valid thinkingLevel ("XHIGH" supported by hydrogen)
+        // Verify fallback request preserved valid thinkingLevel ("XHIGH" supported by helium)
         let body2 = try XCTUnwrap(calls[1].body)
         let json2 = try XCTUnwrap(JSONSerialization.jsonObject(with: body2) as? [String: Any])
         let thinking2 = try XCTUnwrap((json2["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])
@@ -537,7 +567,11 @@ final class GeminiAPIClientTests: XCTestCase {
                 let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
                 return .chunks(response, [Data("{\"error\":{\"code\":500,\"message\":\"Internal\",\"status\":\"INTERNAL\"}}".utf8)])
             }
-            // Third step in Gemini 4+ ladder: gemini-4-hydrogen succeeds
+            if url.contains("/models/gemini-4-helium:") {
+                let response = HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!
+                return .chunks(response, [Data("{\"error\":{\"code\":503,\"message\":\"Overloaded\",\"status\":\"UNAVAILABLE\"}}".utf8)])
+            }
+            // Fourth step in Gemini 4+ ladder: gemini-4-hydrogen succeeds
             let okBody = Data("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Served by 4 Hydrogen\"}]},\"finishReason\":\"STOP\"}]}\n\n".utf8)
             let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return .chunks(response, [okBody])
@@ -561,12 +595,13 @@ final class GeminiAPIClientTests: XCTestCase {
         XCTAssertEqual(servedVersion, "gemini-4-hydrogen")
 
         let calls = recorder.snapshot()
-        XCTAssertEqual(calls.count, 3)
+        XCTAssertEqual(calls.count, 4)
         XCTAssertTrue(calls[0].url.contains("/models/gemini-4-carbon:streamGenerateContent"))
         XCTAssertTrue(calls[1].url.contains("/models/gemini-4-neon:streamGenerateContent"))
-        XCTAssertTrue(calls[2].url.contains("/models/gemini-4-hydrogen:streamGenerateContent"))
+        XCTAssertTrue(calls[2].url.contains("/models/gemini-4-helium:streamGenerateContent"))
+        XCTAssertTrue(calls[3].url.contains("/models/gemini-4-hydrogen:streamGenerateContent"))
 
-        // CRITICAL: gemini-4-carbon clamps XHIGH -> HIGH, while neon/hydrogen receive XHIGH
+        // CRITICAL: gemini-4-carbon clamps XHIGH -> HIGH, while neon/helium/hydrogen receive XHIGH
         let body1 = try XCTUnwrap(calls[0].body)
         let json1 = try XCTUnwrap(JSONSerialization.jsonObject(with: body1) as? [String: Any])
         let thinking1 = try XCTUnwrap((json1["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])
@@ -576,6 +611,50 @@ final class GeminiAPIClientTests: XCTestCase {
         let json3 = try XCTUnwrap(JSONSerialization.jsonObject(with: body3) as? [String: Any])
         let thinking3 = try XCTUnwrap((json3["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])
         XCTAssertEqual(thinking3["thinkingLevel"] as? String, "XHIGH")
+
+        let body4 = try XCTUnwrap(calls[3].body)
+        let json4 = try XCTUnwrap(JSONSerialization.jsonObject(with: body4) as? [String: Any])
+        let thinking4 = try XCTUnwrap((json4["generationConfig"] as? [String: Any])?["thinkingConfig"] as? [String: Any])
+        XCTAssertEqual(thinking4["thinkingLevel"] as? String, "XHIGH")
+    }
+
+    func testHeliumAliasFallbackAndNonThinkingDiscoveredModel() async throws {
+        MockURLProtocol.setHandler { request in
+            let body = """
+            {
+              "models": [
+                {
+                  "name": "models/gemini-helium",
+                  "displayName": "Gemini Helium",
+                  "inputTokenLimit": 1048576,
+                  "outputTokenLimit": 65536,
+                  "thinking": true,
+                  "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                  "name": "models/gemini-5-fast-nothink",
+                  "displayName": "Gemini 5 Fast NoThink",
+                  "inputTokenLimit": 1048576,
+                  "outputTokenLimit": 65536,
+                  "thinking": false,
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+            """
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, [Data(body.utf8)])
+        }
+
+        let models = try await client.listModels(apiKey: "AQ.helium_alias_key")
+        let heliumAlias = try XCTUnwrap(models.first(where: { $0.id == "gemini-helium" }))
+        XCTAssertEqual(heliumAlias.tier, .fast)
+        XCTAssertTrue(heliumAlias.supportedThinkingLevels.contains(.xhigh))
+        XCTAssertFalse(heliumAlias.isCuratedPreset)
+
+        let noThink = try XCTUnwrap(models.first(where: { $0.id == "gemini-5-fast-nothink" }))
+        XCTAssertEqual(noThink.supportedThinkingLevels, [.auto])
+        XCTAssertEqual(noThink.defaultThinkingLevel, .auto)
     }
 
     func testStreamFailoverDoesNotRetryOn401Or400OrWhenDisabled() async {
