@@ -1410,6 +1410,63 @@ final class InterviewSessionViewModelTests: XCTestCase {
         let reloaded = try XCTUnwrap(try harness.memoryStore.loadSession(id: kept.id))
         XCTAssertEqual(reloaded.companyName, "UpdatedCo")
 
+        // 4. Deleting an unrelated inactive session must NOT cancel or invalidate the active session's
+        // in-flight OR debounced save (only target-matching pending saves are cancelled; deletedIDs blocks the deleted one)
+        let unrelatedInFlight = vm.createSession(company: "UnrelatedInFlight", role: "SWE", roundMode: .coding)
+        await vm.flushPendingSaves()
+        vm.selectSession(id: kept.id)
+        let switchedToKept1 = await waitUntil { vm.activeSession?.id == kept.id }
+        XCTAssertTrue(switchedToKept1)
+
+        let unrelatedBarrier = OSAllocatedUnfairLock(initialState: (entered: false, exited: false))
+        harness.memoryStore.setSaveSessionTiming(
+            delaySeconds: 0.06,
+            onEnter: { unrelatedBarrier.withLock { $0.entered = true } },
+            onExit: { unrelatedBarrier.withLock { $0.exited = true } }
+        )
+        vm.updateActiveSessionMetadata(company: "KeptAcrossUnrelatedDelete", debounced: false)
+        let enteredForKept = await waitUntil { unrelatedBarrier.withLock { $0.entered } }
+        XCTAssertTrue(enteredForKept)
+        vm.deleteSession(id: unrelatedInFlight.id)
+        await vm.flushPendingSaves()
+        harness.memoryStore.setSaveSessionTiming(delaySeconds: 0)
+        XCTAssertNil(try harness.memoryStore.loadSession(id: unrelatedInFlight.id))
+        XCTAssertEqual(try harness.memoryStore.loadSession(id: kept.id)?.companyName, "KeptAcrossUnrelatedDelete")
+
+        let unrelatedDebounced = vm.createSession(company: "UnrelatedDebounced", role: "SWE", roundMode: .coding)
+        await vm.flushPendingSaves()
+        vm.selectSession(id: kept.id)
+        let switchedToKept2 = await waitUntil { vm.activeSession?.id == kept.id }
+        XCTAssertTrue(switchedToKept2)
+
+        vm.updateActiveSessionMetadata(company: "KeptDebouncedAfterDelete", debounced: true)
+        vm.deleteSession(id: unrelatedDebounced.id)
+        // Wait for the debounced save naturally without calling flushPendingSaves() to prove sessionSaveTask survived
+        let debouncedKeptSaved = await waitUntil(timeoutSeconds: 2.0) {
+            (try? harness.memoryStore.loadSession(id: kept.id)?.companyName) == "KeptDebouncedAfterDelete"
+        }
+        XCTAssertTrue(debouncedKeptSaved, "Deleting an unrelated session must not cancel active session's debounced save")
+        XCTAssertNil(try harness.memoryStore.loadSession(id: unrelatedDebounced.id))
+
+        // 5. Entering scratch Interview Mode while an active session save is in-flight must drain the save BEFORE clearing activeSessionID
+        let scratchBarrier = OSAllocatedUnfairLock(initialState: (entered: false, exited: false))
+        harness.memoryStore.setSaveSessionTiming(
+            delaySeconds: 0.06,
+            onEnter: { scratchBarrier.withLock { $0.entered = true } },
+            onExit: { scratchBarrier.withLock { $0.exited = true } }
+        )
+        vm.updateActiveSessionMetadata(company: "KeptBeforeScratch", debounced: false)
+        let enteredBeforeScratch = await waitUntil { scratchBarrier.withLock { $0.entered } }
+        XCTAssertTrue(enteredBeforeScratch)
+
+        await vm.enterInterviewMode(preset: .leetcode, useScratchSession: true)
+        harness.memoryStore.setSaveSessionTiming(delaySeconds: 0)
+        XCTAssertTrue(scratchBarrier.withLock { $0.exited })
+        XCTAssertNil(vm.activeSession)
+        XCTAssertNil(try harness.memoryStore.activeSessionID(), "Scratch entry must drain in-flight save before clearing activeSessionID")
+        XCTAssertEqual(try harness.memoryStore.loadSession(id: kept.id)?.companyName, "KeptBeforeScratch")
+        await vm.confirmExitToMaintenanceMode()
+
         await vm.shutdown()
     }
 

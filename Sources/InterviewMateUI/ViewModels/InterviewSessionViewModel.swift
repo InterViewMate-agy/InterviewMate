@@ -759,9 +759,12 @@ public final class InterviewSessionViewModel {
         sessionSelectionEpoch &+= 1
 
         if useScratchSession {
+            await flushPendingSaves()
             activeSession = nil
-            sessionPersistenceGate.withLock { $0.generation &+= 1 }
-            try? core.memoryStore.setActiveSessionID(nil)
+            sessionPersistenceGate.withLock { state in
+                state.generation &+= 1
+                try? core.memoryStore.setActiveSessionID(nil)
+            }
         } else if let sessionID, activeSession?.id != sessionID {
             await flushPendingSaves()
             if let loaded = try? core.memoryStore.loadSession(id: sessionID) {
@@ -1329,15 +1332,14 @@ public final class InterviewSessionViewModel {
             if activeSession?.id == id { activeSession = nil }
             return
         }
-        sessionSaveTask?.cancel()
-        sessionSaveTask = nil
         if pendingSessionToSave?.id == id {
+            sessionSaveTask?.cancel()
+            sessionSaveTask = nil
             pendingSessionToSave = nil
         }
 
         do {
             try sessionPersistenceGate.withLock { state in
-                state.generation &+= 1
                 state.deletedIDs.insert(id)
                 try core.memoryStore.deleteSession(id: id)
             }
