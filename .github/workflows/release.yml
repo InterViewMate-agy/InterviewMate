@@ -17,7 +17,7 @@ permissions:
 jobs:
   build-and-release:
     name: Build & Publish macOS arm64 Installer (.pkg + .zip)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Validate manual release tag input
         if: github.event_name == 'workflow_dispatch'
@@ -78,13 +78,19 @@ jobs:
       - name: Run unit tests
         run: swift test
 
-      - name: Build and sign release .app bundle
+      - name: Build and sign release arm64 .app bundle
         env:
           CODESIGN_IDENTITY: "-"
+          SWIFT_ARCH: "arm64"
         run: |
           ./Scripts/bundle_app.sh release
           plutil -lint build/InterviewMate.app/Contents/Info.plist
           codesign --verify --deep --strict build/InterviewMate.app
+          ARCHS="$(lipo -archs build/InterviewMate.app/Contents/MacOS/InterviewMate)"
+          if [[ "${ARCHS}" != "arm64" ]]; then
+            echo "Error: expected arm64 executable inside InterviewMate.app (got '${ARCHS}')." >&2
+            exit 1
+          fi
 
       - name: Package macOS installer (.pkg), portable archive (.zip), Homebrew Cask, and SHA-256 checksums
         id: package

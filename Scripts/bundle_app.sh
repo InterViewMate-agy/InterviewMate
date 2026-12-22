@@ -46,6 +46,17 @@ FRAMEWORKS_DIR="${CONTENTS_DIR}/Frameworks"
 cd "${ROOT_DIR}"
 
 SWIFT_FLAGS=(-c "${CONFIGURATION}")
+if [[ -n "${SWIFT_ARCH:-}" ]]; then
+    case "${SWIFT_ARCH}" in
+        arm64|x86_64)
+            SWIFT_FLAGS+=(--arch "${SWIFT_ARCH}")
+            ;;
+        *)
+            echo "Error: invalid SWIFT_ARCH '${SWIFT_ARCH}' (expected 'arm64' or 'x86_64')." >&2
+            exit 1
+            ;;
+    esac
+fi
 if [[ "${SWIFTPM_DISABLE_SANDBOX:-0}" == "1" ]]; then
     SWIFT_FLAGS+=(--disable-sandbox)
 fi

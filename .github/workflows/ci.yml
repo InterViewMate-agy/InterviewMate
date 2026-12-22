@@ -52,8 +52,8 @@ jobs:
           ruby -c /tmp/interviewmate-ci.rb
 
   build-and-test:
-    name: Build, Unit Tests & Signed Bundle (macos-latest)
-    runs-on: macos-latest
+    name: Build, Unit Tests & Signed arm64 Bundle (macos-15-intel)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -61,6 +61,7 @@ jobs:
       - name: Print macOS and Swift toolchain versions
         run: |
           sw_vers
+          uname -m
           swift --version
           xcodebuild -version
 
@@ -76,10 +77,17 @@ jobs:
       - name: Run Swift unit test suite
         run: swift test
 
-      - name: Build and verify signed Release .app bundle
+      - name: Build and verify signed arm64 Release .app bundle
         env:
           CODESIGN_IDENTITY: "-"
+          SWIFT_ARCH: "arm64"
         run: |
           ./Scripts/bundle_app.sh release
           plutil -lint build/InterviewMate.app/Contents/Info.plist
           codesign --verify --deep --strict build/InterviewMate.app
+          ARCHS="$(lipo -archs build/InterviewMate.app/Contents/MacOS/InterviewMate)"
+          if [[ "${ARCHS}" != "arm64" ]]; then
+            echo "Error: expected arm64 executable inside InterviewMate.app (got '${ARCHS}')." >&2
+            exit 1
+          fi
+          echo "Verified signed arm64 bundle: ${ARCHS}"
