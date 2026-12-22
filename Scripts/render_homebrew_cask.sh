@@ -77,8 +77,7 @@ cask "interviewmate" do
   version "${VERSION}"
   sha256 "${SHA256_LOWER}"
 
-  url "https://github.com/${REPO}/releases/download/v#{version}/InterviewMate-v#{version}-macos-arm64.zip",
-      verified: "github.com/${REPO}/"
+  url "https://github.com/${REPO}/releases/download/v#{version}/InterviewMate-v#{version}-macos-arm64.zip"
   name "InterviewMate"
   desc "Ambient stealth Gemini 4+ interview copilot for macOS"
   homepage "${HOMEPAGE}"
@@ -89,7 +88,7 @@ cask "interviewmate" do
   end
 
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "InterviewMate.app"
 
