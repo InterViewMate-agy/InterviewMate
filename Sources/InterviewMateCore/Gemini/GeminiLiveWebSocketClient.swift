@@ -560,8 +560,16 @@ public actor GeminiLiveWebSocketClient: GeminiLiveClientProtocol {
             for msg in buffered {
                 _ = await processDecodedMessage(msg, generation: generation)
             }
+            guard !Task.isCancelled, !isIntentionallyDisconnected, generation == sessionGeneration else {
+                return .cancelled
+            }
             return .succeeded
         } catch {
+            // Re-check generation before touching actor state so a stale rollover failure
+            // never tears down or emits errors into a newer `connect()` session.
+            guard !Task.isCancelled, !isIntentionallyDisconnected, generation == sessionGeneration else {
+                return .cancelled
+            }
             previousConnection?.close(code: .goingAway, reason: "Rollover failed; reconnecting")
             activeConnection = nil
 

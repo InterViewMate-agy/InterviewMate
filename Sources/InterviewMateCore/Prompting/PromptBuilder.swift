@@ -63,33 +63,90 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
     public init() {}
 
     /// Wraps untrusted user/external data in explicit XML delimiters while escaping
-    /// any embedded closing tag (`</tag`) case-insensitively so it cannot break out.
+    /// any embedded closing tag (`</tag` plus whitespace, zero-width, and entity tricks)
+    /// case-insensitively so it cannot break out.
     public static func wrapUntrusted(_ content: String, tag: String) -> String {
         let escaped = escapeClosingTag(in: content, tag: tag)
         return "<\(tag)>\n\(escaped)\n</\(tag)>"
     }
 
+    private final class ClosingTagRegexCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: NSRegularExpression] = [:]
+
+        func regex(for tag: String, build: () -> NSRegularExpression?) -> NSRegularExpression? {
+            lock.withLock {
+                if let cached = entries[tag] {
+                    return cached
+                }
+                guard let compiled = build() else { return nil }
+                if entries.count >= 64 {
+                    entries.removeAll(keepingCapacity: false)
+                }
+                entries[tag] = compiled
+                return compiled
+            }
+        }
+    }
+
+    private static let closingTagRegexCache = ClosingTagRegexCache()
+
     private static func escapeClosingTag(in text: String, tag: String) -> String {
-        let closingToken = "</\(tag)"
-        guard text.range(of: closingToken, options: .caseInsensitive) != nil else {
+        guard !tag.isEmpty,
+              text.utf8.contains(0x3C) || text.utf8.contains(0x26) || text.contains("\u{FF1C}") else {
             return text
         }
-        var result = ""
-        result.reserveCapacity(text.count + 8)
-        var searchStart = text.startIndex
-        while let match = text.range(
-            of: closingToken,
-            options: .caseInsensitive,
-            range: searchStart..<text.endIndex
-        ) {
-            result.append(contentsOf: text[searchStart..<match.lowerBound])
-            result.append("<\\/")
-            let tagStart = text.index(match.lowerBound, offsetBy: 2)
-            result.append(contentsOf: text[tagStart..<match.upperBound])
-            searchStart = match.upperBound
+        guard let regex = closingTagRegex(for: tag) else {
+            return text
         }
-        result.append(contentsOf: text[searchStart..<text.endIndex])
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        let matches = regex.matches(in: text, options: [], range: fullRange)
+        guard !matches.isEmpty else {
+            return text
+        }
+
+        var result = ""
+        result.reserveCapacity(text.count + matches.count * 2)
+        var cursor = 0
+        for match in matches {
+            let matchRange = match.range
+            if matchRange.location > cursor {
+                result.append(nsText.substring(with: NSRange(location: cursor, length: matchRange.location - cursor)))
+            }
+            let tagRange = match.range(at: 1)
+            let matchedTag = tagRange.location != NSNotFound ? nsText.substring(with: tagRange) : tag
+            result.append("<\\/")
+            // If the tag itself contained entity-encoded chars (e.g. `&#95;`), emit canonical `tag`
+            // so no encoded closing-tag token survives in the body.
+            result.append(matchedTag.contains("&") ? tag : matchedTag)
+            cursor = matchRange.location + matchRange.length
+        }
+        if cursor < nsText.length {
+            result.append(nsText.substring(with: NSRange(location: cursor, length: nsText.length - cursor)))
+        }
         return result
+    }
+
+    private static func closingTagRegex(for tag: String) -> NSRegularExpression? {
+        closingTagRegexCache.regex(for: tag) {
+            let sep = "[\\s\\x00-\\x1F\\x7F\\u200B-\\u200D\\uFEFF]*"
+            let opener = "(?:<|\\uFF1C|&lt;|&#0*60;?|&#x0*3c;?)"
+            let slash = "(?:(?:/|\\uFF0F)+|&#0*47;?|&#x0*2f;?|&sol;)"
+            var tagPattern = ""
+            for scalar in tag.unicodeScalars {
+                let escapedLiteral = NSRegularExpression.escapedPattern(for: String(scalar))
+                if scalar.isASCII {
+                    let dec = String(scalar.value)
+                    let hex = String(scalar.value, radix: 16)
+                    tagPattern += "(?:\(escapedLiteral)|&#0*\(dec);?|&#x0*\(hex);?)"
+                } else {
+                    tagPattern += escapedLiteral
+                }
+            }
+            let pattern = "\(opener)\(sep)\(slash)\(sep)(\(tagPattern))"
+            return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        }
     }
 
     // MARK: - Tier-2 Reasoner System Instruction

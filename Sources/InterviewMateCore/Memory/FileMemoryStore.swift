@@ -384,7 +384,7 @@ public final class FileMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
     // MARK: - TOCTOU-Free Regular-File Reader & Atomic 0600 Writer
 
     private func readRegularFileSafely(at url: URL) throws -> Data? {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
         if fd < 0 {
             let code = errno
             if code == ENOENT {
@@ -407,6 +407,10 @@ public final class FileMemoryStore: MemoryStoreProtocol, @unchecked Sendable {
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw FileMemoryStoreError.nonRegularFile(url.lastPathComponent)
+        }
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0, (flags & O_NONBLOCK) != 0 {
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
         }
         guard st.st_size >= 0, st.st_size <= Int64(Self.maxJSONFileBytes) else {
             throw FileMemoryStoreError.fileTooLarge(
