@@ -40,6 +40,9 @@ public final class ScreenCaptureKitService: ScreenCaptureServiceProtocol, Sendab
     }
 
     private static let shareableContentCacheTTL: TimeInterval = 10.0
+    /// Upper width cap for single-shot Reasoner screen captures (keeps small-font Colab tracebacks,
+    /// Google Docs proportional text, and split-pane CoderPad/CodePad code razor-sharp on Retina/4K).
+    public static let maxCaptureWidth: Int = 2048
 
     private struct ShareableCacheState: @unchecked Sendable {
         var displaysByID: [UInt32: SCDisplay] = [:]
@@ -110,7 +113,7 @@ public final class ScreenCaptureKitService: ScreenCaptureServiceProtocol, Sendab
     }
 
     public func captureActiveDisplayJPEG(maxWidth: Int, quality: Double) async throws -> Data {
-        let clampedMaxWidth = min(max(maxWidth, 64), 1600)
+        let clampedMaxWidth = min(max(maxWidth, 64), Self.maxCaptureWidth)
         let image = try await captureActiveDisplayCGImage(maxWidth: clampedMaxWidth)
         guard let jpegData = Self.encodeJPEG(image, maxWidth: clampedMaxWidth, quality: quality) else {
             throw PlatformError.screenCaptureFailed("Failed to encode display capture as JPEG.")
@@ -124,8 +127,8 @@ public final class ScreenCaptureKitService: ScreenCaptureServiceProtocol, Sendab
         reasonerMaxWidth: Int,
         reasonerQuality: Double
     ) async throws -> (observerJPEG: Data, reasonerJPEG: Data) {
-        let clampedObserverWidth = min(max(observerMaxWidth, 64), 1600)
-        let clampedReasonerWidth = min(max(reasonerMaxWidth, 64), 1600)
+        let clampedObserverWidth = min(max(observerMaxWidth, 64), Self.maxCaptureWidth)
+        let clampedReasonerWidth = min(max(reasonerMaxWidth, 64), Self.maxCaptureWidth)
         let captureWidth = max(clampedObserverWidth, clampedReasonerWidth)
 
         let image = try await captureActiveDisplayCGImage(maxWidth: captureWidth)
@@ -142,7 +145,7 @@ public final class ScreenCaptureKitService: ScreenCaptureServiceProtocol, Sendab
     /// Captures the resolved target display as a single-shot `CGImage` via `SCScreenshotManager.captureImage`,
     /// explicitly excluding our own `SCRunningApplication`. Uses `SCDisplay` cache keyed by hardware
     /// `CGDirectDisplayID` and refreshes + retries once on stale display handle errors.
-    public func captureActiveDisplayCGImage(maxWidth: Int = 1600) async throws -> CGImage {
+    public func captureActiveDisplayCGImage(maxWidth: Int = ScreenCaptureKitService.maxCaptureWidth) async throws -> CGImage {
         guard CGPreflightScreenCaptureAccess() else {
             throw PlatformError.screenCapturePermissionDenied
         }
@@ -151,7 +154,7 @@ public final class ScreenCaptureKitService: ScreenCaptureServiceProtocol, Sendab
         let envSnapshot = await MainActor.run {
             Self.captureScreenEnvironmentSnapshot()
         }
-        let clampedMaxWidth = min(max(maxWidth, 64), 1600)
+        let clampedMaxWidth = min(max(maxWidth, 64), Self.maxCaptureWidth)
 
         let (initialTargets, initialMayBeStale) = try await resolveCaptureTargets(forceRefresh: false)
         let initialTargetID = resolveTargetDisplayID(

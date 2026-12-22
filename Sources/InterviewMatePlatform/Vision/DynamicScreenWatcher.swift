@@ -8,15 +8,15 @@ import os
 /// - `.off` & `.dynamicOnDemand`: ZERO background polling or workspace screen captures.
 /// - `.windowSwitchDiffGated`: observes `NSWorkspace.didActivateApplicationNotification`,
 ///   waits ~250ms for window settle, performs single-shot `SCScreenshotManager.captureImage`,
-///   and filters via `FrameDiffGate` BEFORE encoding expensive 1600px JPEGs.
+///   and filters via `FrameDiffGate` BEFORE encoding expensive 2048px JPEGs.
 /// - `.continuous1FPSDiffGated`: opt-in timer running single-shot captures gated by `FrameDiffGate`.
 public final class DynamicScreenWatcher: ContinuousScreenWatcherProtocol, Sendable {
     public typealias ImageCaptureProvider = @Sendable (Int) async throws -> CGImage
 
     private static let observerMaxWidth: Int = 1024
     private static let observerQuality: Double = 0.60
-    private static let reasonerMaxWidth: Int = 1600
-    private static let reasonerQuality: Double = 0.75
+    private static let reasonerMaxWidth: Int = 2048
+    private static let reasonerQuality: Double = 0.82
     private static let windowSwitchSettleDelayNanos: UInt64 = 250_000_000
 
     private struct ObserverBox: @unchecked Sendable {

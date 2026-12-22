@@ -239,7 +239,7 @@ final class QuantPresetTests: XCTestCase {
             memoryContext: nil,
             preset: quant
         )
-        XCTAssertTrue(followUp.systemInstruction?.contains("Quant Follow-Up Specialization") == true)
+        XCTAssertTrue(followUp.messages.last?.text?.contains("Quant Follow-Up Specialization") == true)
 
         // Quant question lead-ins (no '?' in ASR transcript, followed by non-question turn so Step-2 lead-in wins)
         let mmTranscript = [

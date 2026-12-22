@@ -373,4 +373,54 @@ final class PlatformAuditRegressionTests: XCTestCase {
         let displacedFinished = await allStreamsFinishPromptly([displacedStream])
         XCTAssertTrue(displacedFinished, "Displaced stream from concurrent start() never finished")
     }
+
+    func testContextMonitorSameAppBrowserTabPollingEmitsUpdatedActiveWindow() async throws {
+        let tabs: [ActiveWindowContext] = [
+            ActiveWindowContext(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome", windowTitle: "Meet - Interview"),
+            ActiveWindowContext(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome", windowTitle: "attention_debug.ipynb - Colab"),
+            ActiveWindowContext(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome", windowTitle: "Coding Round - Google Docs"),
+            ActiveWindowContext(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome", windowTitle: "CoderPad — Live Interview"),
+        ]
+        let indexLock = OSAllocatedUnfairLock(initialState: 0)
+        let monitor = ContextMonitorService(
+            pollInterval: .milliseconds(25),
+            activeWindowProbeOverride: {
+                let idx = indexLock.withLock { current -> Int in
+                    let value = min(current, tabs.count - 1)
+                    if current < tabs.count - 1 {
+                        current += 1
+                    }
+                    return value
+                }
+                return tabs[idx]
+            }
+        )
+
+        let stream = monitor.startMonitoring(includeClipboard: false, includeActiveWindow: true)
+        defer { monitor.stopMonitoring() }
+
+        let collector = Task<[String], Never> {
+            var observedTitles: [String] = []
+            for await event in stream {
+                if case .activeWindow(let ctx) = event, let title = ctx.windowTitle {
+                    observedTitles.append(title)
+                    if observedTitles.contains("CoderPad — Live Interview") {
+                        break
+                    }
+                }
+            }
+            return observedTitles
+        }
+
+        let deadline = Task {
+            try? await Task.sleep(for: .seconds(3))
+            monitor.stopMonitoring()
+        }
+        let observed = await collector.value
+        deadline.cancel()
+
+        XCTAssertTrue(observed.contains("attention_debug.ipynb - Colab"), "Expected Colab same-app tab switch event, got: \(observed)")
+        XCTAssertTrue(observed.contains("Coding Round - Google Docs"), "Expected Google Docs same-app tab switch event, got: \(observed)")
+        XCTAssertTrue(observed.contains("CoderPad — Live Interview"), "Expected CoderPad same-app tab switch event, got: \(observed)")
+    }
 }

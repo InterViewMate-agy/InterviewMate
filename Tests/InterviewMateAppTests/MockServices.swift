@@ -96,19 +96,31 @@ enum TestMediaFixture {
 
 final class MockGeminiClient: GeminiClientProtocol, @unchecked Sendable {
     typealias StreamHandler = @Sendable (GeminiRequest, String) -> AsyncThrowingStream<GeminiStreamChunk, Error>
+    typealias GenerateHandler = @Sendable (GeminiRequest, String) async throws -> GeminiResponse
 
     private struct State {
         var recordedRequests: [GeminiRequest] = []
+        var recordedGenerateRequests: [GeminiRequest] = []
+        var recordedStreamRequests: [GeminiRequest] = []
         var listModelsCallCount: Int = 0
         var streamInvocationCount: Int = 0
         var modelsToReturn: [GeminiModel] = GeminiModel.curatedPresets + GeminiModel.curatedLivePresets
         var streamHandler: StreamHandler?
+        var generateHandler: GenerateHandler?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     var recordedRequests: [GeminiRequest] {
         state.withLock { $0.recordedRequests }
+    }
+
+    var recordedGenerateRequests: [GeminiRequest] {
+        state.withLock { $0.recordedGenerateRequests }
+    }
+
+    var recordedStreamRequests: [GeminiRequest] {
+        state.withLock { $0.recordedStreamRequests }
     }
 
     var streamInvocationCount: Int {
@@ -123,19 +135,35 @@ final class MockGeminiClient: GeminiClientProtocol, @unchecked Sendable {
         state.withLock { $0.streamHandler = handler }
     }
 
+    func setGenerateHandler(_ handler: @escaping GenerateHandler) {
+        state.withLock { $0.generateHandler = handler }
+    }
+
     func listModels(apiKey: String, backend: APIBackend) async throws -> [GeminiModel] {
         state.withLock { $0.listModelsCallCount += 1 }
         return state.withLock { $0.modelsToReturn }
     }
 
     func generateContent(_ request: GeminiRequest, apiKey: String) async throws -> GeminiResponse {
-        state.withLock { $0.recordedRequests.append(request) }
-        return GeminiResponse(text: "Mock generated response", modelVersion: request.modelID)
+        let handler = state.withLock { s -> GenerateHandler? in
+            s.recordedRequests.append(request)
+            s.recordedGenerateRequests.append(request)
+            return s.generateHandler
+        }
+        if let handler {
+            return try await handler(request, apiKey)
+        }
+        return GeminiResponse(
+            text: "Mock generated response",
+            modelVersion: request.modelID,
+            interactionID: request.preferInteractionsAPI ? "v1_mock_anchor_\(request.modelID)" : nil
+        )
     }
 
     func streamGenerateContent(_ request: GeminiRequest, apiKey: String) -> AsyncThrowingStream<GeminiStreamChunk, Error> {
         let handler = state.withLock { s -> StreamHandler? in
             s.recordedRequests.append(request)
+            s.recordedStreamRequests.append(request)
             s.streamInvocationCount += 1
             return s.streamHandler
         }
@@ -148,7 +176,8 @@ final class MockGeminiClient: GeminiClientProtocol, @unchecked Sendable {
                     textDelta: "Mock answer for \(request.modelID)",
                     finishReason: "STOP",
                     usage: GeminiUsage(totalTokenCount: 42),
-                    modelVersion: request.modelID
+                    modelVersion: request.modelID,
+                    interactionID: request.preferInteractionsAPI ? "v1_mock_turn_\(request.modelID)" : nil
                 )
             )
             continuation.finish()
@@ -1115,7 +1144,11 @@ struct ViewModelTestHarness {
     let permissions: MockPermissionsService
     let documentImport: MockDocumentImportService
 
-    init(settings: AppSettings = .default, apiKey: String? = "AIzaMockUnitTestKey12345") {
+    init(
+        settings: AppSettings = .default,
+        apiKey: String? = "AIzaMockUnitTestKey12345",
+        enableAutomaticPrefixWarmUp: Bool = false
+    ) {
         let geminiClient = MockGeminiClient()
         let liveClient = MockGeminiLiveClient()
         let secretStore = MockSecretStore(initialAPIKey: apiKey)
@@ -1177,6 +1210,8 @@ struct ViewModelTestHarness {
         self.hotKeys = hotKeys
         self.permissions = permissions
         self.documentImport = documentImport
-        self.viewModel = InterviewSessionViewModel(core: core, platform: platform, isPreviewMode: false)
+        let vm = InterviewSessionViewModel(core: core, platform: platform, isPreviewMode: false)
+        vm.enableAutomaticPrefixWarmUp = enableAutomaticPrefixWarmUp
+        self.viewModel = vm
     }
 }

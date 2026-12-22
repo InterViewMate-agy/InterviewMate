@@ -358,6 +358,13 @@ public struct GeminiRequest: Sendable, Equatable {
     public let responseMimeType: String?
     public let responseJsonSchema: Data?
     public let fallbackModelIDs: [String]?
+    public let previousInteractionID: String?
+    public let preferInteractionsAPI: Bool
+    /// When `true` and `previousInteractionID` is sent to `/v1beta/interactions`, prior
+    /// turns in `messages` are already anchored on the server, so only the final `user`
+    /// turn is transmitted (if `previousInteractionID` expires and retries without it,
+    /// full `messages` are automatically resent).
+    public let historyAnchoredByPreviousInteraction: Bool
 
     public init(
         backend: APIBackend = .geminiDeveloper,
@@ -370,7 +377,10 @@ public struct GeminiRequest: Sendable, Equatable {
         includeThoughts: Bool = false,
         responseMimeType: String? = nil,
         responseJsonSchema: Data? = nil,
-        fallbackModelIDs: [String]? = nil
+        fallbackModelIDs: [String]? = nil,
+        previousInteractionID: String? = nil,
+        preferInteractionsAPI: Bool = false,
+        historyAnchoredByPreviousInteraction: Bool = false
     ) {
         self.backend = backend
         self.modelID = modelID
@@ -387,6 +397,33 @@ public struct GeminiRequest: Sendable, Equatable {
         self.responseMimeType = responseMimeType
         self.responseJsonSchema = responseJsonSchema
         self.fallbackModelIDs = fallbackModelIDs
+        let trimmedInteraction = previousInteractionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.previousInteractionID = (trimmedInteraction?.isEmpty == false) ? trimmedInteraction : nil
+        self.preferInteractionsAPI = preferInteractionsAPI
+        self.historyAnchoredByPreviousInteraction = historyAnchoredByPreviousInteraction
+    }
+
+    public func withInteractionsCache(
+        previousInteractionID: String?,
+        preferInteractionsAPI: Bool,
+        historyAnchoredByPreviousInteraction: Bool = false
+    ) -> GeminiRequest {
+        GeminiRequest(
+            backend: backend,
+            modelID: modelID,
+            systemInstruction: systemInstruction,
+            messages: messages,
+            temperature: temperature,
+            maxOutputTokens: maxOutputTokens,
+            thinkingLevel: thinkingLevel,
+            includeThoughts: includeThoughts,
+            responseMimeType: responseMimeType,
+            responseJsonSchema: responseJsonSchema,
+            fallbackModelIDs: fallbackModelIDs,
+            previousInteractionID: previousInteractionID,
+            preferInteractionsAPI: preferInteractionsAPI,
+            historyAnchoredByPreviousInteraction: historyAnchoredByPreviousInteraction
+        )
     }
 }
 
@@ -395,17 +432,20 @@ public struct GeminiUsage: Codable, Sendable, Equatable {
     public let candidatesTokenCount: Int?
     public let thoughtsTokenCount: Int?
     public let totalTokenCount: Int?
+    public let cachedContentTokenCount: Int?
 
     public init(
         promptTokenCount: Int? = nil,
         candidatesTokenCount: Int? = nil,
         thoughtsTokenCount: Int? = nil,
-        totalTokenCount: Int? = nil
+        totalTokenCount: Int? = nil,
+        cachedContentTokenCount: Int? = nil
     ) {
         self.promptTokenCount = promptTokenCount
         self.candidatesTokenCount = candidatesTokenCount
         self.thoughtsTokenCount = thoughtsTokenCount
         self.totalTokenCount = totalTokenCount
+        self.cachedContentTokenCount = cachedContentTokenCount
     }
 }
 
@@ -415,19 +455,22 @@ public struct GeminiStreamChunk: Sendable, Equatable {
     public let finishReason: String?
     public let usage: GeminiUsage?
     public let modelVersion: String?
+    public let interactionID: String?
 
     public init(
         textDelta: String = "",
         thoughtDelta: String = "",
         finishReason: String? = nil,
         usage: GeminiUsage? = nil,
-        modelVersion: String? = nil
+        modelVersion: String? = nil,
+        interactionID: String? = nil
     ) {
         self.textDelta = textDelta
         self.thoughtDelta = thoughtDelta
         self.finishReason = finishReason
         self.usage = usage
         self.modelVersion = modelVersion
+        self.interactionID = interactionID
     }
 }
 
@@ -437,19 +480,22 @@ public struct GeminiResponse: Sendable, Equatable {
     public let finishReason: String?
     public let usage: GeminiUsage?
     public let modelVersion: String?
+    public let interactionID: String?
 
     public init(
         text: String,
         thoughts: String = "",
         finishReason: String? = nil,
         usage: GeminiUsage? = nil,
-        modelVersion: String? = nil
+        modelVersion: String? = nil,
+        interactionID: String? = nil
     ) {
         self.text = text
         self.thoughts = thoughts
         self.finishReason = finishReason
         self.usage = usage
         self.modelVersion = modelVersion
+        self.interactionID = interactionID
     }
 }
 
@@ -1215,6 +1261,8 @@ public struct SuggestedAnswer: Identifiable, Sendable, Equatable {
     public var attachedScreenCount: Int
     public var isDebugRefinement: Bool
     public var codeDiffLines: [CodeDiffLine]
+    public var interactionID: String?
+    public var interactionContextHash: String?
 
     public init(
         id: UUID = UUID(),
@@ -1233,7 +1281,9 @@ public struct SuggestedAnswer: Identifiable, Sendable, Equatable {
         fallbackNotice: String? = nil,
         attachedScreenCount: Int = 0,
         isDebugRefinement: Bool = false,
-        codeDiffLines: [CodeDiffLine] = []
+        codeDiffLines: [CodeDiffLine] = [],
+        interactionID: String? = nil,
+        interactionContextHash: String? = nil
     ) {
         self.id = id
         self.question = question
@@ -1253,6 +1303,8 @@ public struct SuggestedAnswer: Identifiable, Sendable, Equatable {
         self.attachedScreenCount = resolvedCount
         self.isDebugRefinement = isDebugRefinement
         self.codeDiffLines = codeDiffLines
+        self.interactionID = interactionID
+        self.interactionContextHash = interactionContextHash
     }
 }
 
@@ -1538,6 +1590,10 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var captureDisplayMode: ScreenCaptureTargetMode
     public var autoSuggestOnQuestion: Bool
     public var enableAsyncLiveMemoryUpdates: Bool
+    /// Opt-in Gemini 4 `/v1beta/interactions` KV-cache prefix prefill + warm-up anchor.
+    /// Off by default for lowest live TTFT (~1.7s on `:streamGenerateContent`); enable for
+    /// ~40-50% lower input cost and server-anchored multi-turn history (+~0.6s TTFT).
+    public var enablePrefixCachePrefill: Bool
     public var context: InterviewContext
     public var ambient: AmbientSettings
 
@@ -1573,6 +1629,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         captureDisplayMode: ScreenCaptureTargetMode = .followInterviewApp,
         autoSuggestOnQuestion: Bool = false,
         enableAsyncLiveMemoryUpdates: Bool = true,
+        enablePrefixCachePrefill: Bool = false,
         context: InterviewContext = .default,
         ambient: AmbientSettings = .default
     ) {
@@ -1602,6 +1659,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.captureDisplayMode = captureDisplayMode
         self.autoSuggestOnQuestion = autoSuggestOnQuestion
         self.enableAsyncLiveMemoryUpdates = enableAsyncLiveMemoryUpdates
+        self.enablePrefixCachePrefill = enablePrefixCachePrefill
         self.context = context
         self.ambient = ambient
     }
@@ -1693,6 +1751,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         case captureDisplayMode
         case autoSuggestOnQuestion
         case enableAsyncLiveMemoryUpdates
+        case enablePrefixCachePrefill
         case context
         case ambient
     }
@@ -1752,6 +1811,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         self.captureDisplayMode = (try? c.decodeIfPresent(ScreenCaptureTargetMode.self, forKey: .captureDisplayMode)) ?? defaults.captureDisplayMode
         self.autoSuggestOnQuestion = (try? c.decodeIfPresent(Bool.self, forKey: .autoSuggestOnQuestion)) ?? defaults.autoSuggestOnQuestion
         self.enableAsyncLiveMemoryUpdates = (try? c.decodeIfPresent(Bool.self, forKey: .enableAsyncLiveMemoryUpdates)) ?? defaults.enableAsyncLiveMemoryUpdates
+        self.enablePrefixCachePrefill = (try? c.decodeIfPresent(Bool.self, forKey: .enablePrefixCachePrefill)) ?? defaults.enablePrefixCachePrefill
         self.context = (try? c.decodeIfPresent(InterviewContext.self, forKey: .context)) ?? defaults.context
         self.ambient = (try? c.decodeIfPresent(AmbientSettings.self, forKey: .ambient)) ?? defaults.ambient
     }

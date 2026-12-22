@@ -87,11 +87,11 @@ final class FrontierMLPreambleTests: XCTestCase {
             memoryContext: nil,
             preset: lcPreset
         )
-        let followUpSystem = followUp.systemInstruction ?? ""
-        XCTAssertTrue(followUpSystem.contains("LeetCode Follow-Up Specialization"))
-        XCTAssertTrue(followUpSystem.contains("online/tiled softmax"))
-        XCTAssertTrue(followUpSystem.contains("KV-cache incremental decoding"))
-        XCTAssertTrue(followUpSystem.contains("bf16/fp16 stability"))
+        let followUpPrompt = followUp.messages.last?.text ?? ""
+        XCTAssertTrue(followUpPrompt.contains("LeetCode Follow-Up Specialization"))
+        XCTAssertTrue(followUpPrompt.contains("online/tiled softmax"))
+        XCTAssertTrue(followUpPrompt.contains("KV-cache incremental decoding"))
+        XCTAssertTrue(followUpPrompt.contains("bf16/fp16 stability"))
     }
 
     func testSystemDesignPresetCoversVRAMKVCacheParallelismOnDevicePCCAndEvals() {
@@ -202,14 +202,14 @@ final class FrontierMLPreambleTests: XCTestCase {
             memoryContext: nil,
             preset: InterviewPresetProfile.builtIn(for: .leetcode)
         )
-        let debugSystem = debugReq.systemInstruction ?? ""
-        XCTAssertTrue(debugSystem.contains("ML & Systems Diagnostic Triage"))
-        XCTAssertTrue(debugSystem.contains("silent broadcasting"))
-        XCTAssertTrue(debugSystem.contains("causal/left-padding mask"))
-        XCTAssertTrue(debugSystem.contains("fp16"))
-        XCTAssertTrue(debugSystem.contains("in-place autograd corruption"))
-        XCTAssertTrue(debugSystem.contains("data/tokenizer/label corruption"))
-        XCTAssertTrue(debugSystem.contains("CodeDiffEngine"))
+        let debugPrompt = debugReq.messages.last?.text ?? ""
+        XCTAssertTrue(debugPrompt.contains("ML & Systems Diagnostic Triage"))
+        XCTAssertTrue(debugPrompt.contains("silent broadcasting"))
+        XCTAssertTrue(debugPrompt.contains("causal/left-padding mask"))
+        XCTAssertTrue(debugPrompt.contains("fp16"))
+        XCTAssertTrue(debugPrompt.contains("in-place autograd corruption"))
+        XCTAssertTrue(debugPrompt.contains("data/tokenizer/label corruption"))
+        XCTAssertTrue(debugPrompt.contains("CodeDiffEngine"))
     }
 
     // MARK: - 3. Tier-1 Observer: Progressive Multi-Part, H4 Vision-Off Consistency & L1 LeetCode Purity

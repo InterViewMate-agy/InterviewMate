@@ -29,6 +29,7 @@ struct AnswerStreamView: View {
         let addedDiffCount = answer.codeDiffLines.filter { $0.kind == .added }.count
         let removedDiffCount = answer.codeDiffLines.filter { $0.kind == .removed }.count
         let parsedBlocks = viewModel.isShowingCodeDiff ? [] : MarkdownBlockParser.parse(answer.answerText)
+        let stageLandmarks = Self.extractStageLandmarks(from: parsedBlocks)
 
         return VStack(alignment: .leading, spacing: 0) {
             // Question Headline + Inline < 1/2 > Pager
@@ -122,7 +123,12 @@ struct AnswerStreamView: View {
 
             // Scrollable Answer / Diff Body (generous 18pt margins, zero enclosing box border)
             ScrollViewReader { proxy in
-                PreviewSafeScrollView(.vertical, showsIndicators: true, isPreviewMode: viewModel.isPreviewMode) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !viewModel.isShowingCodeDiff && stageLandmarks.count >= 2 {
+                        stageJumpBar(landmarks: stageLandmarks, proxy: proxy)
+                    }
+
+                    PreviewSafeScrollView(.vertical, showsIndicators: true, isPreviewMode: viewModel.isPreviewMode) {
                     VStack(alignment: .leading, spacing: 12) {
                         Color.clear
                             .frame(height: 0)
@@ -192,6 +198,7 @@ struct AnswerStreamView: View {
                     .padding(.bottom, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                }
                 .onChange(of: viewModel.scrollTick) { _, _ in
                     scrollWithKeyboard(proxy: proxy, answer: answer, blockCount: parsedBlocks.count)
                 }
@@ -257,6 +264,68 @@ struct AnswerStreamView: View {
             .buttonStyle(.plain)
         }
         .fixedSize()
+    }
+
+    // MARK: - Quiet Stage Jump Bar (Human-Paced Section Landmarks)
+
+    struct StageLandmark: Identifiable, Equatable {
+        let blockIndex: Int
+        let step: String
+        let label: String
+        var id: Int { blockIndex }
+    }
+
+    static func extractStageLandmarks(from blocks: [MarkdownBlock]) -> [StageLandmark] {
+        var result: [StageLandmark] = []
+        for (idx, block) in blocks.enumerated() {
+            if case .heading(_, let text) = block,
+               let parsed = HumanReadingPacer.parseStageHeading(text) {
+                result.append(
+                    StageLandmark(
+                        blockIndex: idx,
+                        step: parsed.step,
+                        label: parsed.shortLabel
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private func stageJumpBar(landmarks: [StageLandmark], proxy: ScrollViewProxy) -> some View {
+        PreviewSafeScrollView(.horizontal, showsIndicators: false, isPreviewMode: viewModel.isPreviewMode) {
+            HStack(spacing: 6) {
+                ForEach(landmarks) { item in
+                    Button {
+                        currentScrollIndex = item.blockIndex
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            proxy.scrollTo("md-block-\(item.blockIndex)", anchor: .top)
+                        }
+                        viewModel.recordHUDInteraction()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(item.step)
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(HUDTheme.accent)
+                            Text(item.label)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(HUDTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(HUDTheme.surfaceChip)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 8)
+        }
     }
 
     // MARK: - Preset-Specific Monochrome Ghost Refinement Chips
@@ -385,6 +454,20 @@ struct AnswerStreamView: View {
         }
         if let tokens = answer.usage?.totalTokenCount {
             parts.append(formatCompactTokens(tokens))
+        }
+        if let cached = answer.usage?.cachedContentTokenCount,
+           cached > 0,
+           let promptTokens = answer.usage?.promptTokenCount,
+           promptTokens > 0 {
+            let pct = Int((Double(cached) / Double(promptTokens) * 100.0).rounded())
+            parts.append("\(pct)% cached")
+        }
+        if !answer.isStreaming && !answer.answerText.isEmpty {
+            let profile = HumanReadingPacer.analyze(answer.answerText)
+            if profile.estimatedGlanceReadSeconds >= 15 {
+                let secs = Int(profile.estimatedGlanceReadSeconds.rounded())
+                parts.append("~\(secs)s pace")
+            }
         }
         if answer.attachedScreenCount > 1 {
             parts.append("Screen ×\(answer.attachedScreenCount)")

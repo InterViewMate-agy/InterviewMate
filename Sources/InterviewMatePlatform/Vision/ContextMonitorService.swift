@@ -31,8 +31,15 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
         let value: NSObjectProtocol
     }
 
+    private struct FrontmostAppSnapshot: Sendable {
+        let pid: pid_t
+        let appName: String
+        let bundleIdentifier: String?
+    }
+
     private final class MonitorState: @unchecked Sendable {
         var sessionID: UInt64 = 0
+        var activationGeneration: UInt64 = 0
         var continuation: AsyncStream<ContextUpdateEvent>.Continuation?
         var workspaceObserver: ObserverBox?
         var clipboardTask: Task<Void, Never>?
@@ -51,31 +58,60 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: MonitorState())
+    private let activeWindowProbeOverride: (@Sendable () async -> ActiveWindowContext?)?
+    private let pollInterval: Duration
 
-    public init() {}
+    public init() {
+        self.activeWindowProbeOverride = nil
+        self.pollInterval = .milliseconds(750)
+    }
+
+    internal init(
+        pollInterval: Duration = .milliseconds(750),
+        activeWindowProbeOverride: (@Sendable () async -> ActiveWindowContext?)? = nil
+    ) {
+        self.activeWindowProbeOverride = activeWindowProbeOverride
+        self.pollInterval = pollInterval
+    }
 
     deinit {
         stopMonitoring()
     }
 
     public func currentActiveWindow() async -> ActiveWindowContext? {
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let frontmost: ActiveWindowContext? = await MainActor.run {
-            guard let app = NSWorkspace.shared.frontmostApplication else {
-                return nil
-            }
-            if app.processIdentifier == ownPID {
-                return nil
-            }
-            return Self.makeActiveWindowContext(from: app)
-        }
-
-        if let frontmost {
+        if let frontmost = await probeFrontmostExternalWindow() {
             stateLock.withLock { $0.lastActiveWindow = frontmost }
             return frontmost
         }
 
         return stateLock.withLock { $0.lastActiveWindow }
+    }
+
+    /// Reads the current frontmost external application's metadata on `@MainActor`
+    /// and resolves its window title off `@MainActor` without mutating `lastActiveWindow`.
+    private func probeFrontmostExternalWindow() async -> ActiveWindowContext? {
+        if let override = activeWindowProbeOverride {
+            return await override()
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let snapshot: FrontmostAppSnapshot? = await MainActor.run {
+            guard let app = NSWorkspace.shared.frontmostApplication,
+                  app.processIdentifier != ownPID
+            else {
+                return nil
+            }
+            return FrontmostAppSnapshot(
+                pid: app.processIdentifier,
+                appName: app.localizedName ?? app.bundleIdentifier ?? "Unknown App",
+                bundleIdentifier: app.bundleIdentifier
+            )
+        }
+        guard let snapshot else { return nil }
+
+        return await Task.detached(priority: .utility) {
+            Self.makeActiveWindowContext(from: snapshot)
+        }.value
     }
 
     public func currentClipboardText() async -> ClipboardContext? {
@@ -116,10 +152,17 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
         if includeActiveWindow {
             installActiveWindowObserver(expectedSessionID: expectedSessionID)
             let initialTask = Task.detached(priority: .utility) { [weak self] in
-                guard let self, let current = await self.currentActiveWindow() else { return }
+                guard let self else { return }
+                let generationBeforeProbe = self.stateLock.withLock { $0.activationGeneration }
+                guard let current = await self.probeFrontmostExternalWindow() else { return }
                 guard !Task.isCancelled else { return }
                 let cont = self.stateLock.withLock { state -> AsyncStream<ContextUpdateEvent>.Continuation? in
-                    guard state.isRunning && state.sessionID == expectedSessionID else { return nil }
+                    guard state.isRunning
+                        && state.sessionID == expectedSessionID
+                        && state.activationGeneration == generationBeforeProbe
+                    else {
+                        return nil
+                    }
                     state.lastActiveWindow = current
                     return state.continuation
                 }
@@ -135,8 +178,12 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
             }
         }
 
-        if includeClipboard {
-            startClipboardPolling(expectedSessionID: expectedSessionID)
+        if includeClipboard || includeActiveWindow {
+            startBackgroundPolling(
+                expectedSessionID: expectedSessionID,
+                includeClipboard: includeClipboard,
+                includeActiveWindow: includeActiveWindow
+            )
         }
 
         return stream
@@ -218,13 +265,34 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
                 return
             }
 
-            let context = Self.makeActiveWindowContext(from: app)
-            let continuation = self.stateLock.withLock { state -> AsyncStream<ContextUpdateEvent>.Continuation? in
+            let snapshot = FrontmostAppSnapshot(
+                pid: app.processIdentifier,
+                appName: app.localizedName ?? app.bundleIdentifier ?? "Unknown App",
+                bundleIdentifier: app.bundleIdentifier
+            )
+            let observedGeneration = self.stateLock.withLock { state -> UInt64? in
                 guard state.isRunning && state.sessionID == expectedSessionID else { return nil }
-                state.lastActiveWindow = context
-                return state.continuation
+                state.activationGeneration &+= 1
+                return state.activationGeneration
             }
-            continuation?.yield(.activeWindow(context))
+            guard let observedGeneration else { return }
+
+            // Resolve window title via CGWindowList off the main thread so activation callbacks never stall UI.
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self else { return }
+                let context = Self.makeActiveWindowContext(from: snapshot)
+                let continuation = self.stateLock.withLock { state -> AsyncStream<ContextUpdateEvent>.Continuation? in
+                    guard state.isRunning
+                        && state.sessionID == expectedSessionID
+                        && state.activationGeneration == observedGeneration
+                    else {
+                        return nil
+                    }
+                    state.lastActiveWindow = context
+                    return state.continuation
+                }
+                continuation?.yield(.activeWindow(context))
+            }
         }
 
         let observerBox = ObserverBox(value: observer)
@@ -238,13 +306,22 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
         }
     }
 
-    private func startClipboardPolling(expectedSessionID: UInt64) {
+    /// Polls clipboard `changeCount` (~750ms) and lightweight same-app browser tab title changes (~1.5s)
+    /// so switching Chrome/Arc/Safari tabs between Zoom/Meet, Google Colab, Google Docs, and CoderPad/CodePad
+    /// updates `ActiveWindowContext` even when the frontmost macOS application did not change.
+    private func startBackgroundPolling(
+        expectedSessionID: UInt64,
+        includeClipboard: Bool,
+        includeActiveWindow: Bool
+    ) {
+        let interval = self.pollInterval
         let task = Task.detached(priority: .utility) { [weak self] in
-            var lastChangeCount: Int = autoreleasepool { NSPasteboard.general.changeCount }
+            var lastChangeCount: Int = includeClipboard ? autoreleasepool { NSPasteboard.general.changeCount } : 0
+            var tickCount = 0
 
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .milliseconds(750), tolerance: .milliseconds(250))
+                    try await Task.sleep(for: interval, tolerance: .milliseconds(100))
                 } catch {
                     break
                 }
@@ -252,6 +329,33 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
 
                 let stillRunning = self.stateLock.withLock { $0.isRunning && $0.sessionID == expectedSessionID }
                 guard stillRunning else { break }
+
+                tickCount &+= 1
+
+                if includeActiveWindow && (tickCount % 2 == 0) {
+                    let generationBeforeProbe = self.stateLock.withLock { $0.activationGeneration }
+                    if let currentWindow = await self.probeFrontmostExternalWindow() {
+                        guard !Task.isCancelled else { break }
+                        let cont = self.stateLock.withLock { state -> AsyncStream<ContextUpdateEvent>.Continuation? in
+                            guard state.isRunning
+                                && state.sessionID == expectedSessionID
+                                && state.activationGeneration == generationBeforeProbe
+                            else {
+                                return nil
+                            }
+                            if state.lastActiveWindow?.appName == currentWindow.appName
+                                && state.lastActiveWindow?.windowTitle == currentWindow.windowTitle
+                                && state.lastActiveWindow?.bundleIdentifier == currentWindow.bundleIdentifier {
+                                return nil
+                            }
+                            state.lastActiveWindow = currentWindow
+                            return state.continuation
+                        }
+                        cont?.yield(.activeWindow(currentWindow))
+                    }
+                }
+
+                guard includeClipboard else { continue }
 
                 let observedChangeCount: Int = autoreleasepool { NSPasteboard.general.changeCount }
                 guard observedChangeCount != lastChangeCount else { continue }
@@ -430,12 +534,11 @@ public final class ContextMonitorService: ContextMonitorServiceProtocol, Sendabl
 
     // MARK: - AppKit Window Extraction
 
-    private static func makeActiveWindowContext(from app: NSRunningApplication) -> ActiveWindowContext {
-        let appName = app.localizedName ?? app.bundleIdentifier ?? "Unknown App"
-        let title = bestEffortWindowTitle(forPID: app.processIdentifier)
+    private static func makeActiveWindowContext(from snapshot: FrontmostAppSnapshot) -> ActiveWindowContext {
+        let title = bestEffortWindowTitle(forPID: snapshot.pid)
         return ActiveWindowContext(
-            appName: appName,
-            bundleIdentifier: app.bundleIdentifier,
+            appName: snapshot.appName,
+            bundleIdentifier: snapshot.bundleIdentifier,
             windowTitle: title,
             capturedAt: Date()
         )

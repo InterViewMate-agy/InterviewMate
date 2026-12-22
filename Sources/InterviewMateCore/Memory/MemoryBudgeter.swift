@@ -17,6 +17,14 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
     public static let layer2PrepMaxChars = 2_780    // <= 700 tokens
     public static let layer3GlobalMaxChars = 3_580  // <= 900 tokens
 
+    /// Richer static-prefix budgets used exclusively for `staticReasonerBlock`, which is
+    /// prefilled ONCE into Gemini 4 KV cache (`0.05x` cached read cost) instead of being
+    /// re-prefilled from scratch on every turn. Preserves full CV, uploaded Research Decks,
+    /// project cards, STAR stories, and Prep Brief without aggressive truncation.
+    public static let staticLayer2PrepMaxChars = 4_800    // <= 1,200 tokens
+    public static let staticLayer3GlobalMaxChars = 14_400 // <= 3,600 tokens
+    public static let maxStaticReasonerChars = staticLayer2PrepMaxChars + staticLayer3GlobalMaxChars // <= 4,800 tokens
+
     private static let stopWords: Set<String> = [
         "the", "and", "for", "with", "that", "this", "from", "have", "what", "how",
         "would", "could", "should", "about", "into", "your", "you", "our", "are",
@@ -70,13 +78,19 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
         }
 
         let keywords = extractKeywords(from: activeQuery, session: effectiveSession)
+        // Session-level keywords (independent of per-question `activeQuery`) keep the static
+        // Global + Prep prefix 100% byte-identical across every turn for KV-cache prefix reuse.
+        let sessionKeywords = extractKeywords(from: nil, session: effectiveSession)
 
         let rankedProjects: [ProjectMemoryCard]
         let rankedDocuments: [ContextDocumentRecord]
+        let staticRankedProjects: [ProjectMemoryCard]
+        let staticRankedDocuments: [ContextDocumentRecord]
         if allowGlobal {
+            let matchedIDs = Set(effectiveSession?.prepBrief?.matchedProjectIDs ?? [])
             rankedProjects = rankProjects(
                 effectiveGlobal.projects,
-                matchedIDs: Set(effectiveSession?.prepBrief?.matchedProjectIDs ?? []),
+                matchedIDs: matchedIDs,
                 keywords: keywords,
                 mode: effectiveMode
             )
@@ -87,9 +101,29 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
                 mode: effectiveMode,
                 presetKind: preset?.kind
             )
+            if sessionKeywords == keywords {
+                staticRankedProjects = rankedProjects
+                staticRankedDocuments = rankedDocuments
+            } else {
+                staticRankedProjects = rankProjects(
+                    effectiveGlobal.projects,
+                    matchedIDs: matchedIDs,
+                    keywords: sessionKeywords,
+                    mode: effectiveMode
+                )
+                staticRankedDocuments = rankDocuments(
+                    effectiveGlobal.documents,
+                    hasCVText: !effectiveGlobal.cvText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    keywords: sessionKeywords,
+                    mode: effectiveMode,
+                    presetKind: preset?.kind
+                )
+            }
         } else {
             rankedProjects = []
             rankedDocuments = []
+            staticRankedProjects = []
+            staticRankedDocuments = []
         }
         let matchedProjectTitles = Array(rankedProjects.prefix(3).map(\.name))
 
@@ -117,18 +151,48 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
             )
             : ""
 
-        // Assemble strictly in priority order: Layer 1 (never starved) -> Layer 2 -> Layer 3.
+        let staticLayer2 = allowPrep
+            ? buildLayer2PrepBrief(
+                session: effectiveSession,
+                keywords: sessionKeywords,
+                expandedForKVCache: true
+            )
+            : ""
+        let staticLayer3 = allowGlobal
+            ? buildLayer3GlobalMemory(
+                global: effectiveGlobal,
+                session: effectiveSession,
+                rankedProjects: staticRankedProjects,
+                rankedDocuments: staticRankedDocuments,
+                keywords: sessionKeywords,
+                mode: effectiveMode,
+                presetKind: preset?.kind,
+                expandedForKVCache: true
+            )
+            : ""
+
+        // KV-cache-optimal static prefix: Global Memory (least volatile) -> Active Prep Brief.
+        let staticLayers = [staticLayer3, staticLayer2].filter { !$0.isEmpty }
+        let staticReasonerBlock = clamp(
+            staticLayers.joined(separator: "\n\n"),
+            maxChars: Self.maxStaticReasonerChars
+        )
+        let liveReasonerBlock = layer1
+
+        // Combined `reasonerBlock` retains Layer 1 -> Layer 2 -> Layer 3 priority for direct consumers.
         let nonEmptyLayers = [layer1, layer2, layer3].filter { !$0.isEmpty }
         let rawReasoner = nonEmptyLayers.joined(separator: "\n\n")
         let reasonerBlock = clamp(rawReasoner, maxChars: Self.maxReasonerChars)
 
-        if observerDigest.isEmpty && reasonerBlock.isEmpty {
+        if observerDigest.isEmpty && reasonerBlock.isEmpty && staticReasonerBlock.isEmpty && liveReasonerBlock.isEmpty {
             return .empty
         }
 
         return MemoryPromptContext(
             observerDigest: observerDigest,
             reasonerBlock: reasonerBlock,
+            staticReasonerBlock: staticReasonerBlock,
+            liveReasonerBlock: liveReasonerBlock,
             matchedProjectTitles: matchedProjectTitles,
             estimatedObserverTokens: Self.estimateTokens(for: observerDigest),
             estimatedReasonerTokens: Self.estimateTokens(for: reasonerBlock)
@@ -280,13 +344,23 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
 
     private func buildLayer2PrepBrief(
         session: InterviewSessionMemory?,
-        keywords: Set<String>
+        keywords: Set<String>,
+        expandedForKVCache: Bool = false
     ) -> String {
         guard let prep = session?.prepBrief else { return "" }
         let notes = prep.customPrepNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prep.topicCheatsheets.isEmpty || !notes.isEmpty || !prep.likelyQuestions.isEmpty else {
             return ""
         }
+
+        let maxSheets = expandedForKVCache ? 6 : 3
+        let maxAngles = expandedForKVCache ? 5 : 3
+        let maxPitfalls = expandedForKVCache ? 4 : 2
+        let maxNumbers = expandedForKVCache ? 4 : 2
+        let perSheetMaxChars = expandedForKVCache ? 900 : 520
+        let notesMaxChars = expandedForKVCache ? 2_000 : 700
+        let maxLikely = expandedForKVCache ? 6 : 3
+        let maxTotalChars = expandedForKVCache ? Self.staticLayer2PrepMaxChars : Self.layer2PrepMaxChars
 
         var lines: [String] = ["#### Active Prep Brief"]
 
@@ -300,41 +374,41 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
                     if lhs.score != rhs.score { return lhs.score > rhs.score }
                     return lhs.offset < rhs.offset
                 }
-                .prefix(3)
+                .prefix(maxSheets)
                 .map(\.sheet)
 
             for sheet in topSheets {
                 var details: [String] = []
                 if !sheet.keyAngles.isEmpty {
-                    details.append("Angles: " + sheet.keyAngles.prefix(3).joined(separator: "; "))
+                    details.append("Angles: " + sheet.keyAngles.prefix(maxAngles).joined(separator: "; "))
                 }
                 if !sheet.pitfallsToAvoid.isEmpty {
-                    details.append("Avoid: " + sheet.pitfallsToAvoid.prefix(2).joined(separator: "; "))
+                    details.append("Avoid: " + sheet.pitfallsToAvoid.prefix(maxPitfalls).joined(separator: "; "))
                 }
                 if !sheet.suggestedMetricsOrNumbers.isEmpty {
-                    details.append("Numbers: " + sheet.suggestedMetricsOrNumbers.prefix(2).joined(separator: "; "))
+                    details.append("Numbers: " + sheet.suggestedMetricsOrNumbers.prefix(maxNumbers).joined(separator: "; "))
                 }
                 let line = "- **\(sheet.topic)**: " + details.joined(separator: " | ")
-                lines.append(clamp(line, maxChars: 520))
+                lines.append(clamp(line, maxChars: perSheetMaxChars))
             }
         }
 
         if !notes.isEmpty {
-            lines.append("Custom Prep Notes: " + clamp(notes, maxChars: 700))
+            lines.append("Custom Prep Notes: " + clamp(notes, maxChars: notesMaxChars))
         }
 
         let likely = prep.likelyQuestions
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .prefix(3)
+            .prefix(maxLikely)
         if !likely.isEmpty {
             lines.append("Anticipated Probes: " + likely.joined(separator: " | "))
         }
 
-        return clampLines(lines, maxChars: Self.layer2PrepMaxChars)
+        return clampLines(lines, maxChars: maxTotalChars)
     }
 
-    // MARK: - Layer 3: Matched Global Memory (<= 900 tokens)
+    // MARK: - Layer 3: Matched Global Memory (<= 900t compact / <= 3,600t KV-cached static prefix)
 
     private func buildLayer3GlobalMemory(
         global: GlobalMemory,
@@ -343,8 +417,10 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
         rankedDocuments: [ContextDocumentRecord],
         keywords: Set<String>,
         mode: InterviewMode,
-        presetKind: InterviewPresetKind?
+        presetKind: InterviewPresetKind?,
+        expandedForKVCache: Bool = false
     ) -> String {
+        let maxTotalChars = expandedForKVCache ? Self.staticLayer3GlobalMaxChars : Self.layer3GlobalMaxChars
         let level = global.targetLevel.trimmingCharacters(in: .whitespacesAndNewlines)
         let stack = global.coreTechStack
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -381,7 +457,7 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
                 var parts: [String] = []
                 let trimmedSummary = doc.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedSummary.isEmpty {
-                    parts.append(clamp(trimmedSummary, maxChars: 220))
+                    parts.append(clamp(trimmedSummary, maxChars: expandedForKVCache ? 450 : 220))
                 }
                 let trimmedBody = doc.extractedText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedBody.isEmpty,
@@ -403,18 +479,24 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
 
         var profileParts: [String] = []
         if !level.isEmpty { profileParts.append("Target Level: \(level)") }
-        if !stack.isEmpty { profileParts.append("Core Stack: \(stack.prefix(12).joined(separator: ", "))") }
+        if !stack.isEmpty { profileParts.append("Core Stack: \(stack.prefix(expandedForKVCache ? 20 : 12).joined(separator: ", "))") }
         if !profileParts.isEmpty {
             addLine(profileParts.joined(separator: " | "))
         }
 
         // In Research & Project Deep Dive, surface uploaded Research Decks & Project Briefs FIRST so they are never starved.
         if presetKind == .researchDeepDive, !rankedDocuments.isEmpty {
-            appendDocumentLines(limit: 3, perDocMaxChars: 640)
+            appendDocumentLines(
+                limit: expandedForKVCache ? 4 : 3,
+                perDocMaxChars: expandedForKVCache ? 2_800 : 640
+            )
         }
 
-        // Projects (top 3 ranked)
-        for project in rankedProjects.prefix(3) {
+        // Projects
+        let projectLimit = expandedForKVCache ? 8 : 3
+        let projectSummaryMax = expandedForKVCache ? 420 : 220
+        let projectLineMax = expandedForKVCache ? 880 : 480
+        for project in rankedProjects.prefix(projectLimit) {
             var parts: [String] = []
             let meta = [project.role, project.timeframe]
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -422,24 +504,29 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
                 .joined(separator: ", ")
             let title = meta.isEmpty ? project.name : "\(project.name) (\(meta))"
             if !project.techStack.isEmpty {
-                parts.append("Stack: \(project.techStack.prefix(6).joined(separator: ", "))")
+                parts.append("Stack: \(project.techStack.prefix(expandedForKVCache ? 10 : 6).joined(separator: ", "))")
             }
             if !project.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                parts.append(clamp(project.summary.trimmingCharacters(in: .whitespacesAndNewlines), maxChars: 220))
+                parts.append(clamp(project.summary.trimmingCharacters(in: .whitespacesAndNewlines), maxChars: projectSummaryMax))
             }
             if !project.metrics.isEmpty {
-                parts.append("Metrics: \(project.metrics.prefix(3).joined(separator: "; "))")
+                parts.append("Metrics: \(project.metrics.prefix(expandedForKVCache ? 6 : 3).joined(separator: "; "))")
             }
             if !project.architectureDecisions.isEmpty {
-                parts.append("Arch: \(project.architectureDecisions.prefix(2).joined(separator: "; "))")
+                parts.append("Arch: \(project.architectureDecisions.prefix(expandedForKVCache ? 4 : 2).joined(separator: "; "))")
             }
-            addLine(clamp("- Project **\(title)**: " + parts.joined(separator: " | "), maxChars: 480))
+            addLine(clamp("- Project **\(title)**: " + parts.joined(separator: " | "), maxChars: projectLineMax))
         }
 
         // Uploaded Context Documents for System Design & General/Behavioral presets (when not already placed first).
         if presetKind != .researchDeepDive, !rankedDocuments.isEmpty {
-            let docBudget = (presetKind == .systemDesign || mode == .systemDesign) ? 480 : 380
-            appendDocumentLines(limit: 2, perDocMaxChars: docBudget)
+            let docBudget: Int
+            if expandedForKVCache {
+                docBudget = (presetKind == .systemDesign || mode == .systemDesign) ? 2_600 : 2_000
+            } else {
+                docBudget = (presetKind == .systemDesign || mode == .systemDesign) ? 480 : 380
+            }
+            appendDocumentLines(limit: expandedForKVCache ? 4 : 2, perDocMaxChars: docBudget)
         }
 
         // STAR Stories (prioritized in behavioral/general; still surface top matched story elsewhere)
@@ -450,45 +537,50 @@ public struct MemoryBudgeter: MemoryBudgeterProtocol, Sendable {
             keywords: keywords,
             mode: mode
         )
-        let storyLimit = (mode == .behavioral) ? 3 : (mode == .coding ? 1 : 2)
+        let storyLimit: Int
+        if expandedForKVCache {
+            storyLimit = (mode == .behavioral) ? 6 : (mode == .coding ? 2 : 4)
+        } else {
+            storyLimit = (mode == .behavioral) ? 3 : (mode == .coding ? 1 : 2)
+        }
         for story in rankedStories.prefix(storyLimit) {
             var parts: [String] = []
             if !story.themes.isEmpty {
-                parts.append("[\(story.themes.prefix(3).joined(separator: ", "))]")
+                parts.append("[\(story.themes.prefix(4).joined(separator: ", "))]")
             }
-            if !story.situation.isEmpty { parts.append("S: \(clamp(story.situation, maxChars: 90))") }
-            if !story.action.isEmpty { parts.append("A: \(clamp(story.action, maxChars: 140))") }
-            if !story.result.isEmpty { parts.append("R: \(clamp(story.result, maxChars: 100))") }
-            if !story.metrics.isEmpty { parts.append("Metrics: \(story.metrics.prefix(2).joined(separator: "; "))") }
-            addLine(clamp("- Story **\(story.title)**: " + parts.joined(separator: " | "), maxChars: 440))
+            if !story.situation.isEmpty { parts.append("S: \(clamp(story.situation, maxChars: expandedForKVCache ? 180 : 90))") }
+            if !story.action.isEmpty { parts.append("A: \(clamp(story.action, maxChars: expandedForKVCache ? 280 : 140))") }
+            if !story.result.isEmpty { parts.append("R: \(clamp(story.result, maxChars: expandedForKVCache ? 200 : 100))") }
+            if !story.metrics.isEmpty { parts.append("Metrics: \(story.metrics.prefix(expandedForKVCache ? 4 : 2).joined(separator: "; "))") }
+            addLine(clamp("- Story **\(story.title)**: " + parts.joined(separator: " | "), maxChars: expandedForKVCache ? 800 : 440))
         }
 
-        // Technical Notes (top 2 ranked)
+        // Technical Notes
         let rankedNotes = rankTechnicalNotes(global.technicalNotes, keywords: keywords, mode: mode)
-        for note in rankedNotes.prefix(2) {
+        for note in rankedNotes.prefix(expandedForKVCache ? 6 : 2) {
             var parts: [String] = []
             if !note.keyPoints.isEmpty {
-                parts.append("Points: \(note.keyPoints.prefix(3).joined(separator: "; "))")
+                parts.append("Points: \(note.keyPoints.prefix(expandedForKVCache ? 5 : 3).joined(separator: "; "))")
             }
             if !note.tradeoffs.isEmpty {
-                parts.append("Trade-offs: \(note.tradeoffs.prefix(2).joined(separator: "; "))")
+                parts.append("Trade-offs: \(note.tradeoffs.prefix(expandedForKVCache ? 4 : 2).joined(separator: "; "))")
             }
-            addLine(clamp("- Tech Note **\(note.topic)** (\(note.category)): " + parts.joined(separator: " | "), maxChars: 340))
+            addLine(clamp("- Tech Note **\(note.topic)** (\(note.category)): " + parts.joined(separator: " | "), maxChars: expandedForKVCache ? 600 : 340))
         }
 
-        // Permanent facts (up to 8)
+        // Permanent facts
         if !facts.isEmpty {
-            addLine(clamp("Permanent Facts: " + facts.prefix(8).joined(separator: " • "), maxChars: 480))
+            addLine(clamp("Permanent Facts: " + facts.prefix(expandedForKVCache ? 14 : 8).joined(separator: " • "), maxChars: expandedForKVCache ? 900 : 480))
         }
 
-        // CV Excerpt fallback when structured cards are sparse or budget remains (incremental length tracking).
-        let remaining = Self.layer3GlobalMaxChars - currentLength - 18
+        // CV Excerpt: in KV-cached static prefix mode, preserve full CV (up to 4,800 chars) whenever budget allows.
+        let remaining = maxTotalChars - currentLength - 18
         if !trimmedCV.isEmpty && remaining >= 240 {
-            let cvBudget = min(1_400, remaining)
+            let cvBudget = min(expandedForKVCache ? 4_800 : 1_400, remaining)
             addLine("CV Excerpt: " + clamp(trimmedCV, maxChars: cvBudget))
         }
 
-        return clampLines(lines, maxChars: Self.layer3GlobalMaxChars)
+        return clampLines(lines, maxChars: maxTotalChars)
     }
 
     // MARK: - Relevance Ranking Helpers (Schwartzian Transform)

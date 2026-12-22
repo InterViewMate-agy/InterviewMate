@@ -686,6 +686,13 @@ public struct InterviewSessionMemory: Identifiable, Codable, Sendable, Equatable
 public struct MemoryPromptContext: Sendable, Equatable {
     public let observerDigest: String
     public let reasonerBlock: String
+    /// Session-invariant Global Memory + Active Prep Brief formatted in deterministic
+    /// session order (independent of per-question `activeQuery`) so `systemInstruction`
+    /// remains byte-identical across turns for Gemini 4 KV-cache prefix reuse.
+    public let staticReasonerBlock: String
+    /// Per-turn volatile Live Local Session Memory injected into the `user` turn
+    /// so mutating live commitments/constraints never bust the cached system prefix.
+    public let liveReasonerBlock: String
     public let matchedProjectTitles: [String]
     public let estimatedObserverTokens: Int
     public let estimatedReasonerTokens: Int
@@ -693,12 +700,16 @@ public struct MemoryPromptContext: Sendable, Equatable {
     public init(
         observerDigest: String,
         reasonerBlock: String,
+        staticReasonerBlock: String = "",
+        liveReasonerBlock: String = "",
         matchedProjectTitles: [String] = [],
         estimatedObserverTokens: Int = 0,
         estimatedReasonerTokens: Int = 0
     ) {
         self.observerDigest = observerDigest
         self.reasonerBlock = reasonerBlock
+        self.staticReasonerBlock = staticReasonerBlock
+        self.liveReasonerBlock = liveReasonerBlock
         self.matchedProjectTitles = matchedProjectTitles
         self.estimatedObserverTokens = estimatedObserverTokens
         self.estimatedReasonerTokens = estimatedReasonerTokens
@@ -707,6 +718,8 @@ public struct MemoryPromptContext: Sendable, Equatable {
     public static let empty = MemoryPromptContext(
         observerDigest: "",
         reasonerBlock: "",
+        staticReasonerBlock: "",
+        liveReasonerBlock: "",
         matchedProjectTitles: [],
         estimatedObserverTokens: 0,
         estimatedReasonerTokens: 0
@@ -715,6 +728,8 @@ public struct MemoryPromptContext: Sendable, Equatable {
     public var isEmpty: Bool {
         observerDigest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && reasonerBlock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && staticReasonerBlock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && liveReasonerBlock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 

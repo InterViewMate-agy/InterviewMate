@@ -309,7 +309,9 @@ final class CoreV002UpgradeTests: XCTestCase {
         XCTAssertTrue(lcSystem.contains("Brute → Optimal Intuition"))
         XCTAssertTrue(lcSystem.contains("Dry-Run & Likely Follow-Ups"))
         XCTAssertTrue(lcSystem.contains("Prefer Swift 6 value types."))
-        XCTAssertTrue(lcSystem.contains("Using sliding window"))
+        // Volatile Live Local Session Memory is deferred to the user turn so systemInstruction stays KV-cache static.
+        XCTAssertFalse(lcSystem.contains("Using sliding window"))
+        XCTAssertTrue(lcReq.messages.first?.text?.contains("Using sliding window") == true)
         XCTAssertFalse(lcSystem.contains("UNIQUE_RESUME_SHOULD_VANISH_IN_LEETCODE"))
         XCTAssertFalse(lcSystem.contains("UNIQUE_JD_SHOULD_VANISH_IN_LEETCODE"))
         XCTAssertFalse(lcSystem.contains("Matched Global Candidate Memory"))
@@ -346,7 +348,8 @@ final class CoreV002UpgradeTests: XCTestCase {
             fallbackModelIDs: customFallbacks
         )
         XCTAssertEqual(lcFollowUp.fallbackModelIDs, customFallbacks)
-        XCTAssertTrue(lcFollowUp.systemInstruction?.contains("LeetCode Follow-Up Specialization") == true)
+        XCTAssertEqual(lcFollowUp.systemInstruction, lcReq.systemInstruction, "Follow-up must keep systemInstruction byte-identical to Turn 1 for KV-cache prefix reuse")
+        XCTAssertTrue(lcFollowUp.messages.last?.text?.contains("LeetCode Follow-Up Specialization") == true)
 
         // 4B. System Design preset
         let sdSystem = builder.buildSystemInstruction(

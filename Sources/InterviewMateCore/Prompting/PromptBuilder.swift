@@ -178,12 +178,40 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         memoryContext: MemoryPromptContext? = nil,
         preset: InterviewPresetProfile? = nil
     ) -> String {
+        buildSystemInstruction(
+            context: context,
+            modelTier: modelTier,
+            memoryContext: memoryContext,
+            preset: preset,
+            includeVolatileLiveMemory: true
+        )
+    }
+
+    /// Builds the Tier-2 Reasoner system instruction with explicit control over whether
+    /// volatile Live Local Session Memory is embedded in `systemInstruction` (`true` for
+    /// standalone inspection) or deferred to the `user` turn (`false` for KV-cache-stable
+    /// request prefixes across an entire interview session).
+    public func buildSystemInstruction(
+        context: InterviewContext,
+        modelTier: ModelTier?,
+        memoryContext: MemoryPromptContext?,
+        preset: InterviewPresetProfile?,
+        includeVolatileLiveMemory: Bool
+    ) -> String {
         let allowGlobalMemory = preset?.usesGlobalMemory ?? true
         let allowPrepBrief = preset?.usesPrepBrief ?? true
+        let candidateMemoryBlock: String?
+        if includeVolatileLiveMemory {
+            candidateMemoryBlock = memoryContext?.reasonerBlock
+        } else {
+            let trimmedStatic = memoryContext?.staticReasonerBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+            candidateMemoryBlock = (trimmedStatic?.isEmpty == false) ? trimmedStatic : memoryContext?.reasonerBlock
+        }
         let effectiveMemoryBlock = Self.filteredReasonerMemoryBlock(
-            memoryContext?.reasonerBlock,
+            candidateMemoryBlock,
             allowGlobalMemory: allowGlobalMemory,
-            allowPrepBrief: allowPrepBrief
+            allowPrepBrief: allowPrepBrief,
+            includeLiveMemory: includeVolatileLiveMemory
         )
         let hasMemoryBlock = (effectiveMemoryBlock?.isEmpty == false)
         let effectiveStyle = preset?.answerStyle ?? context.answerStyle
@@ -219,12 +247,14 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         \(Self.instructionHierarchyRule)
 
         FIRST-150ms OPENING HOOK (CRITICAL):
-        - Your VERY FIRST streamed line MUST be a single crisp, speakable thesis / direct answer prefixed with `**Lead:** ` (e.g., `**Lead:** Use a hash map plus doubly-linked list so get and put both stay strictly O(1).`) so the candidate can start talking within 1 second while details stream below.
+        - Line 1 MUST be ONE natural human sentence prefixed with `**Lead:** ` (<= 22 words, plain English—never dense jargon) so the candidate can open smoothly within 1 second (e.g., `**Lead:** I'd first clarify input bounds and duplicates, then solve this in O(n) with a hash map.`).
 
-        GLANCEABILITY & ANTI-AI-CLICHÉ RULES:
-        - ZERO meta-commentary, pleasantries, or AI filler. NEVER write "Sure!", "Great question!", "Here's how you could answer:", "Let's dive in", "It is important to note", "In conclusion", or apologies.
-        - Every bullet MUST start with a **2–4 word bold anchor phrase** and stay compact (<= 18 words per bullet outside code blocks/spoken scripts) so the candidate can absorb it in a 0.5-second glance while maintaining eye contact.
-        - Use crisp, confident, natural engineering English ready to speak aloud — never stiff textbook essays.
+        HUMAN INTERVIEW PACING & VISUAL READABILITY (NON-NEGOTIABLE):
+        - Sound like a sharp, calm human candidate collaborating as a teammate — NEVER like a textbook or AI report ("First, let me check...", "At a high level...", "Does that sound good before I dive in?").
+        - PROGRESSIVE HUMAN FLOW (NEVER dump technical details up front!): (1) clarify boundaries/scope first, (2) pitch the plain-English high-level idea + check in, (3) give concise step-by-step details/code/math, (4) verify aloud with a sanity trace or follow-up.
+        - COGNITIVE PROCESSING BUDGET (LIVE DIVIDED ATTENTION): Candidates glance in 1–3s bursts while listening and speaking. Keep `Lead` + Stage 1 + Stage 2 compact (~50–80 words total, readable in 3–5s); place code, deep math, and detailed trade-offs BELOW Stage 2.
+        - ULTRA-HIGH HUD READABILITY (ZERO WALLS OF TEXT): NEVER write multi-sentence paragraphs outside code blocks/spoken scripts. Use short `### ` numbered headings with blank lines, and 1-line bullets (`<= 16 words` outside code blocks) starting with a **2–3 word bold anchor** (`**Negatives?**`, `**Core Idea:**`, `**Check-In:**`).
+        - ZERO AI filler: NEVER write "Sure!", "Great question!", "Here's how you could answer:", "Let's dive in", "It is important to note", "In conclusion", or apologies.
 
         CONVERSATION CONTINUITY:
         - Always read `Recent Conversation Transcript`, `Live Observer Context`, and `Interview Memory Context` first to see what `[You]` (the candidate) ALREADY stated, proposed, or coded.
@@ -260,6 +290,18 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             }
         }
 
+        if let addendum = preset?.customPromptAddendum?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !addendum.isEmpty {
+            sections.append(
+                "Preset Custom Instructions (follow strictly within safety bounds):\n\(truncated(addendum, maxLength: Self.maxReasonerProfileFieldCharacters))"
+            )
+        }
+
+        let custom = context.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            sections.append("Custom User Instructions (follow strictly within safety bounds):\n\(truncated(custom, maxLength: Self.maxReasonerProfileFieldCharacters))")
+        }
+
         if let memoryBlock = effectiveMemoryBlock, !memoryBlock.isEmpty {
             let heading: String
             if allowGlobalMemory {
@@ -273,18 +315,6 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
                 "\(heading)\n"
                     + Self.wrapUntrusted(memoryBlock, tag: "untrusted_memory")
             )
-        }
-
-        if let addendum = preset?.customPromptAddendum?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !addendum.isEmpty {
-            sections.append(
-                "Preset Custom Instructions (follow strictly within safety bounds):\n\(truncated(addendum, maxLength: Self.maxReasonerProfileFieldCharacters))"
-            )
-        }
-
-        let custom = context.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty {
-            sections.append("Custom User Instructions (follow strictly within safety bounds):\n\(truncated(custom, maxLength: Self.maxReasonerProfileFieldCharacters))")
         }
 
         return sections.joined(separator: "\n\n")
@@ -597,10 +627,15 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             resolvedQuestion = "Provide the highest-impact interview talking points based on the available context."
         }
 
+        let liveMemoryBlock = Self.resolvedLiveReasonerMemoryBlock(
+            from: memoryContext,
+            allowLiveMemory: preset?.usesLiveLocalMemory ?? true
+        )
         let userPrompt = assembleReasonerUserPrompt(
             question: resolvedQuestion,
             observerSummary: nil,
             urgency: nil,
+            liveMemoryBlock: liveMemoryBlock,
             transcript: transcript,
             clipboard: clipboard,
             activeWindow: activeWindow,
@@ -620,7 +655,8 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
                 context: effectiveContext,
                 modelTier: model.tier,
                 memoryContext: memoryContext,
-                preset: preset
+                preset: preset,
+                includeVolatileLiveMemory: false
             ),
             messages: [
                 GeminiMessage(role: .user, text: userPrompt, attachments: attachments),
@@ -724,10 +760,15 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
 
         let validJPEGs = screenJPEG.flatMap { $0.isEmpty ? nil : [$0] } ?? []
 
+        let liveMemoryBlock = Self.resolvedLiveReasonerMemoryBlock(
+            from: memoryContext,
+            allowLiveMemory: preset?.usesLiveLocalMemory ?? true
+        )
         let userPrompt = assembleReasonerUserPrompt(
             question: delegated.question,
             observerSummary: delegated.summaryContext,
             urgency: delegated.urgency,
+            liveMemoryBlock: liveMemoryBlock,
             transcript: transcript,
             clipboard: clipboard,
             activeWindow: activeWindow,
@@ -744,7 +785,8 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
                 context: effectiveContext,
                 modelTier: model.tier,
                 memoryContext: memoryContext,
-                preset: preset
+                preset: preset,
+                includeVolatileLiveMemory: false
             ),
             messages: [
                 GeminiMessage(role: .user, text: userPrompt, attachments: attachments),
@@ -854,7 +896,8 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             context: effectiveContext,
             modelTier: model.tier,
             memoryContext: memoryContext,
-            preset: preset
+            preset: preset,
+            includeVolatileLiveMemory: false
         )
         let presetFollowUpExtra: String
         if preset?.kind == .leetcode {
@@ -864,10 +907,10 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         } else {
             presetFollowUpExtra = ""
         }
-        let followUpSystem = """
-        \(baseSystem)
-
-        Stateful Follow-Up Refinement Rubric:
+        // Keep `systemInstruction` 100% byte-identical across Turn 1 and Follow-Up turns so
+        // Gemini 4 KV cache retains BOTH `systemInstruction` AND prior Q+A history on follow-ups.
+        let followUpRubric = """
+        ### Stateful Follow-Up Refinement Rubric
         - You are refining your own previous answer shown in the prior `model` turn of this conversation.
         - Preserve what already works and directly satisfy the candidate's follow-up refinement request (e.g., Optimize, Edge Cases, Shorter, 30s Spoken, or custom follow-up) without repeating unchanged boilerplate.
         - Start immediately on line 1 with `**Lead:** ` summarizing the exact refinement, optimization, or takeaway in 1 speakable sentence.
@@ -886,9 +929,15 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             ? "(No previous answer text recorded.)"
             : previousAnswer.answerText
 
+        let liveMemoryBlock = Self.resolvedLiveReasonerMemoryBlock(
+            from: memoryContext,
+            allowLiveMemory: preset?.usesLiveLocalMemory ?? true
+        )
         let turn3Text = assembleFollowUpUserPrompt(
             heading: "### Follow-Up Refinement Request",
             prompt: resolvedFollowUp,
+            rubricBlock: followUpRubric,
+            liveMemoryBlock: liveMemoryBlock,
             transcript: transcript,
             clipboard: clipboard,
             activeWindow: activeWindow,
@@ -909,7 +958,7 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         return GeminiRequest(
             backend: backend,
             modelID: model.id,
-            systemInstruction: followUpSystem,
+            systemInstruction: baseSystem,
             messages: messages,
             temperature: temperature,
             maxOutputTokens: 4096,
@@ -1018,12 +1067,13 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             context: effectiveContext,
             modelTier: model.tier,
             memoryContext: memoryContext,
-            preset: preset
+            preset: preset,
+            includeVolatileLiveMemory: false
         )
-        let debugSystem = """
-        \(baseSystem)
-
-        Debug & Fix Rubric (STRICT):
+        // Keep `systemInstruction` 100% byte-identical across Turn 1 and Debug turns so
+        // Gemini 4 KV cache retains BOTH `systemInstruction` AND prior code/screenshot Q+A.
+        let debugRubric = """
+        ### Debug & Fix Rubric (STRICT)
         - Compare the current code, error trace, loss/metric curve, or failing test shown in the attached screen capture(s) against your previous answer in the prior `model` turn.
         - **ML & Systems Diagnostic Triage** (when debugging PyTorch/ML/training/inference code): systematically isolate (1) tensor shape / silent broadcasting bugs, (2) causal/left-padding mask or RoPE/KV-cache index off-by-one errors, (3) numerical precision traps (`fp16` overflow vs. `bf16`, missing grad clipping, Adam `eps` too small, `NaN` in softmax/log), (4) GPU OOM / hidden `.item()`/`.cpu()` sync stalls / in-place autograd corruption, and (5) data/tokenizer/label corruption.
         - **Line 1 (`**Lead:** `)**: State the exact bug and root cause in 1 crisp, speakable sentence (cite exact line/test/error if visible).
@@ -1044,9 +1094,15 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             ? "(No previous solution recorded.)"
             : previousAnswer.answerText
 
+        let liveMemoryBlock = Self.resolvedLiveReasonerMemoryBlock(
+            from: memoryContext,
+            allowLiveMemory: preset?.usesLiveLocalMemory ?? true
+        )
         let turn3Text = assembleFollowUpUserPrompt(
             heading: "### Debug & Fix Request",
             prompt: debugPrompt,
+            rubricBlock: debugRubric,
+            liveMemoryBlock: liveMemoryBlock,
             transcript: transcript,
             clipboard: clipboard,
             activeWindow: activeWindow,
@@ -1067,7 +1123,7 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         return GeminiRequest(
             backend: backend,
             modelID: model.id,
-            systemInstruction: debugSystem,
+            systemInstruction: baseSystem,
             messages: messages,
             temperature: temperature,
             maxOutputTokens: 4096,
@@ -1232,11 +1288,13 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             preset: preset
         )
 
+        let adaptiveTTL = HumanReadingPacer.recommendedWhisperTTL(headline: headline, detail: detail)
+
         return AmbientWhisper(
             headline: headline,
             detail: detail,
             category: category,
-            ttlSeconds: 12.0,
+            ttlSeconds: adaptiveTTL,
             isFromTier2Stream: true
         )
     }
@@ -1868,6 +1926,7 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         question: String,
         observerSummary: String?,
         urgency: String?,
+        liveMemoryBlock: String?,
         transcript: [TranscriptSegment],
         clipboard: ClipboardContext?,
         activeWindow: ActiveWindowContext?,
@@ -1889,6 +1948,7 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
 
         appendContextBlocks(
             to: &blocks,
+            liveMemoryBlock: liveMemoryBlock,
             transcript: transcript,
             clipboard: clipboard,
             activeWindow: activeWindow,
@@ -1896,13 +1956,15 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             hasAudioAttachment: hasAudioAttachment
         )
 
-        blocks.append("Start immediately with `**Lead:** ` on line 1, honor what `[You]` already said, and deliver the crisp HUD Markdown answer now.")
+        blocks.append("Start immediately with `**Lead:** ` in natural spoken English, follow the preset's progressive human pacing (clarify/frame first -> high-level idea -> concise details, zero walls of prose), honor what `[You]` already said, and keep every bullet short and glanceable.")
         return blocks.joined(separator: "\n\n")
     }
 
     private func assembleFollowUpUserPrompt(
         heading: String,
         prompt: String,
+        rubricBlock: String?,
+        liveMemoryBlock: String?,
         transcript: [TranscriptSegment],
         clipboard: ClipboardContext?,
         activeWindow: ActiveWindowContext?,
@@ -1910,10 +1972,14 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         closingDirective: String
     ) -> String {
         var blocks: [String] = []
+        if let rubric = rubricBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !rubric.isEmpty {
+            blocks.append(rubric)
+        }
         blocks.append("\(heading)\n\(prompt)")
 
         appendContextBlocks(
             to: &blocks,
+            liveMemoryBlock: liveMemoryBlock,
             transcript: transcript,
             clipboard: clipboard,
             activeWindow: activeWindow,
@@ -1927,12 +1993,20 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
 
     private func appendContextBlocks(
         to blocks: inout [String],
+        liveMemoryBlock: String?,
         transcript: [TranscriptSegment],
         clipboard: ClipboardContext?,
         activeWindow: ActiveWindowContext?,
         screenAttachmentCount: Int,
         hasAudioAttachment: Bool
     ) {
+        if let liveMemory = liveMemoryBlock?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !liveMemory.isEmpty {
+            blocks.append(
+                "### Live Local Session Memory\n"
+                    + Self.wrapUntrusted(liveMemory, tag: "untrusted_memory")
+            )
+        }
         if let formattedTranscript = formatTranscriptWindow(transcript) {
             blocks.append(
                 "### Recent Conversation Transcript\n"
@@ -1972,9 +2046,15 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
 
         var attachmentNotes: [String] = []
         if screenAttachmentCount > 1 {
-            attachmentNotes.append("\(screenAttachmentCount) chronological screenshots of the interview prompt/code are attached (earliest to latest). Synthesize details across all \(screenAttachmentCount) screenshots—such as multi-part problem specs, helper definitions, and the latest code or test output—without restating obvious screen text.")
+            attachmentNotes.append("\(screenAttachmentCount) chronological screenshots of the interview prompt/code are attached (earliest to latest). Synthesize details across all \(screenAttachmentCount) screenshots—such as multi-part problem specs, prior notebook cells or helper definitions, and the latest code or test output—without restating obvious screen text.")
         } else if screenAttachmentCount == 1 {
-            attachmentNotes.append("A high-resolution screenshot of the active display is attached. Read exact signatures, line numbers, errors, failing tests, or diagrams directly without restating obvious screen text.")
+            attachmentNotes.append("A high-resolution screenshot of the active display is attached. Read exact signatures, line numbers, errors, failing tests, notebook outputs, or diagrams directly without restating obvious screen text.")
+        }
+        if screenAttachmentCount > 0 {
+            let surface = InterviewScreenSurface.detect(from: activeWindow)
+            if let surfaceHint = surface.screenReadingGuidance {
+                attachmentNotes.append(surfaceHint)
+            }
         }
         if hasAudioAttachment {
             attachmentNotes.append("A recent WAV clip of the interview audio is attached. Prioritize the interviewer's spoken question in the audio.")
@@ -2050,15 +2130,69 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         case global
     }
 
+    private static func resolvedLiveReasonerMemoryBlock(
+        from memoryContext: MemoryPromptContext?,
+        allowLiveMemory: Bool = true
+    ) -> String? {
+        guard allowLiveMemory, let memoryContext else { return nil }
+        let directLive = memoryContext.liveReasonerBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !directLive.isEmpty {
+            return directLive
+        }
+        return extractLiveReasonerMemoryBlock(memoryContext.reasonerBlock)
+    }
+
+    private static func extractLiveReasonerMemoryBlock(_ rawBlock: String?) -> String? {
+        guard let raw = rawBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let normalizedNewlines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalizedNewlines.split(separator: "\n", omittingEmptySubsequences: false)
+
+        var currentSection: MemoryBlockSection = .other
+        var keptLines: [String] = []
+        var previousWasBlank = false
+
+        for lineSlice in lines {
+            let line = String(lineSlice)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // Only transition section on canonical MemoryBudgeter headers so embedded `#### `
+            // headings inside a candidate's Markdown CV, Prep notes, or Live notes cannot
+            // prematurely exit an active section.
+            if trimmed.hasPrefix("#### Matched Global Candidate Memory") {
+                currentSection = .global
+            } else if trimmed.hasPrefix("#### Active Prep Brief") {
+                currentSection = .prep
+            } else if trimmed.hasPrefix("#### Live Local Session Memory") {
+                currentSection = .live
+            }
+            guard currentSection == .live else { continue }
+            if trimmed.isEmpty {
+                if !keptLines.isEmpty && !previousWasBlank {
+                    keptLines.append("")
+                    previousWasBlank = true
+                }
+            } else {
+                keptLines.append(line)
+                previousWasBlank = false
+            }
+        }
+        let joined = keptLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
     private static func filteredReasonerMemoryBlock(
         _ rawBlock: String?,
         allowGlobalMemory: Bool,
-        allowPrepBrief: Bool
+        allowPrepBrief: Bool,
+        includeLiveMemory: Bool = true
     ) -> String? {
         guard let raw = rawBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        if allowGlobalMemory && allowPrepBrief {
+        if allowGlobalMemory && allowPrepBrief && includeLiveMemory {
             return raw
         }
 
@@ -2076,22 +2210,23 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
             let line = String(lineSlice)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            if trimmed.hasPrefix("#### ") {
-                if trimmed.hasPrefix("#### Matched Global Candidate Memory") {
-                    currentSection = .global
-                } else if trimmed.hasPrefix("#### Active Prep Brief") {
-                    currentSection = .prep
-                } else if trimmed.hasPrefix("#### Live Local Session Memory") {
-                    currentSection = .live
-                } else {
-                    currentSection = .other
-                }
+            // Only transition section on canonical MemoryBudgeter headers so embedded `#### `
+            // headings inside a CV, Prep Brief, or Live note never bypass section stripping.
+            if trimmed.hasPrefix("#### Matched Global Candidate Memory") {
+                currentSection = .global
+            } else if trimmed.hasPrefix("#### Active Prep Brief") {
+                currentSection = .prep
+            } else if trimmed.hasPrefix("#### Live Local Session Memory") {
+                currentSection = .live
             }
 
             if currentSection == .global && !allowGlobalMemory {
                 continue
             }
             if currentSection == .prep && !allowPrepBrief {
+                continue
+            }
+            if currentSection == .live && !includeLiveMemory {
                 continue
             }
             if !allowGlobalMemory && trimmed.contains("CV Excerpt:") {
@@ -2150,62 +2285,73 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         switch preset.kind {
         case .leetcode:
             return """
-            - Line 1 (`**Lead:** `): State the exact algorithmic pattern, ML primitive invariant, or stateful design plus optimal Time & Space Big-O in 1 crisp, speakable sentence.
-            - **Clarify (1–2 quick checks)**: Confirm key constraints (input size `N`, negatives/duplicates, empty/single-element inputs, integer overflow, mutability; or tensor shapes, `dtype`/precision, padding/mask convention, concurrency).
-            - **Brute → Optimal Intuition**: 2 crisp bullets pinpointing the brute-force bottleneck and why the optimal data structure, vectorization/tiling, or invariant eliminates it.
-            - **Clean Idiomatic Code**: Zero boilerplate, bug-free complete fenced code block strictly matching the programming language visible in the editor, screenshot, or clipboard.
-              - **ML Primitives From-Scratch** (Attention, GQA/MQA, RoPE, KV-cache, FlashAttention tiling/online softmax, LayerNorm/RMSNorm, AdamW, LoRA, `torch.autograd.Function`, BPE, beam search, Gumbel-Max/weighted sampler): annotate inline tensor shapes `(B, H, S, d_k)`, avoid high-level `torch.nn` shortcuts when asked from scratch, enforce numerical stability (`max`-subtraction / log-sum-exp, `float32` accumulation under `bf16`/`fp16`, `-inf` masking *after* `1/√d_k` scaling, `eps`, `unbiased=False`, no in-place autograd corruption), and guard broadcasting / all-masked-row edge cases.
-              - **Progressive Multi-Part Systems Coding** (versioned KV store, GPU credit ledger, concurrent crawler, stack-sample profiler, trie tokenizer, resumable iterator): encapsulate state modularly so Parts 2–4 (TTL, snapshots, persistence, rate-limiting, concurrency) extend cleanly without a rewrite; enforce explicit locking, termination, and idempotency invariants.
-            - **Dry-Run & Likely Follow-Ups**: Trace 1 tricky edge case (or shape/stability check) briefly, then preempt 1–2 likely follow-up twists (streaming input, O(1) extra space, concurrency, huge `k`, KV-cache incremental decoding, or `bf16` stability).
+            Pace the answer exactly like a real top engineering candidate in a live coding round (NEVER jump straight into dense details or code before clarifying boundary conditions, pitching the high-level idea, and checking in):
+            - Line 1 (`**Lead:** `): 1 natural spoken opening sentence stating what you'll clarify first plus the high-level strategy and target Big-O.
+            - `### 1. Clarify First (Ask Out Loud)`: 2–3 ultra-short questions/boundary checks to ask before designing (input size `N`, empty/null or single-element inputs, negatives/duplicates, sortedness, integer overflow, in-place mutability; or tensor shapes, `dtype`/precision, padding/causal masks, concurrency).
+            - `### 2. High-Level Idea (15s Pitch)`: **Brute → Optimal Intuition** in 2–3 plain-English micro-bullets (<= 16 words each): quick naive baseline → the bottleneck → the core data structure/invariant, exact Time & Space Big-O, and a brief spoken check-in cue (*"Does this approach sound good before I code?"*).
+            - `### 3. Step-by-Step Plan`: 3–4 tiny numbered narration checkpoints (key state, main loop/invariant, edge handling) so the candidate can think out loud smoothly while coding without awkward silence.
+            - `### 4. Clean Idiomatic Code`: One complete, bug-free fenced code block strictly matching the language visible in the editor, screenshot, or clipboard (clean variable names, zero `...` elisions).
+              - *Only when asked **ML Primitives From-Scratch*** (Attention, GQA/MQA, RoPE, KV-cache, FlashAttention tiling/online softmax, LayerNorm/RMSNorm, AdamW, LoRA, `torch.autograd.Function`, BPE, beam search, Gumbel-Max/weighted sampler): keep the same 1→2→3→4 human pacing, annotate inline tensor shapes `(B, H, S, d_k)`, avoid high-level `torch.nn` shortcuts, enforce numerical stability (`max`-subtraction / log-sum-exp, `float32` accumulation under `bf16`/`fp16`, `-inf` masking *after* `1/√d_k` scaling, `eps`, `unbiased=False`, no in-place autograd corruption), and guard broadcasting / all-masked-row edge cases.
+              - *Only when asked **Progressive Multi-Part Systems Coding*** (versioned KV store, GPU credit ledger, concurrent crawler, stack-sample profiler, trie tokenizer, resumable iterator): encapsulate state modularly so Parts 2–4 (TTL, snapshots, persistence, rate-limiting, concurrency) extend cleanly without a rewrite; enforce explicit locking, termination, and idempotency invariants.
+            - `### 5. Dry-Run & Likely Follow-Ups`: Never say "I'm done" cold — give a 1-line dry-run trace on a normal + tricky corner case (`[]`, 1-element, duplicates/negatives, or shape/stability check), restate final **Time Complexity** & **Space Complexity**, and add 1–2 short follow-up cues (streaming input, O(1) extra space, concurrency, huge `k`, KV-cache incremental decoding, or `bf16` stability).
             """
         case .systemDesign:
             return """
-            - Line 1 (`**Lead:** `): Deliver a 1-line Senior/Staff architectural thesis.
-            - **Scope & Back-of-the-Envelope Numbers**: Concrete QPS, storage, read:write ratio, bandwidth, and latency p99 SLO targets; for ML/LLM rounds also compute exact hardware budgets — training VRAM (`weights + grads + AdamW ~16B/param + activations`), KV-cache GB (`2·L·H_kv·d·B·S·bytes`), prefill (compute/FLOP-bound, TTFT) vs. decode (HBM-bandwidth-bound, TPOT), or on-device RAM / ANE bandwidth / thermal budgets.
-            - **Core Architecture & Data Flow**: Crisp APIs, data model, exact database/cache/queue choices **and WHY** they beat concrete alternatives.
-              - **ML / LLM / On-Device Adaptation** (when ML-scoped): Define exact problem framing, proxy-label/class-imbalance/negative-sampling strategy, cold-start, and offline-online feature skew/leakage prevention (never hand-wave "pull logs"); map baseline → frontier serving (Multi-stage RecSys Two-Tower → Heavy Ranker → Re-ranker; LLM continuous batching, chunked prefill, PagedAttention, GQA/MQA, speculative decoding; RAG/Agent hybrid dense+sparse retrieval, cross-encoder, permission/prompt-injection boundaries; or On-Device INT4/FP8 PTQ/QAT/SmoothQuant + Private Cloud Compute (PCC) privacy handoff).
-            - **Bottlenecks, Sharding & Failure Modes**: Address hot keys/partitions, CAP trade-offs, backpressure, idempotency, and multi-region failover; for distributed ML/LLM address 3D parallelism (DP / FSDP-ZeRO-1/2/3 / TP over NVLink / PP 1F1B bubble), stragglers/checkpointing, slice-based offline evals (tail/safety/LLM-as-a-judge), online A/B guardrails, drift monitoring, and fallback heuristics.
-            - **Real-World Experience Hook**: When directly relevant, anchor one concise point in a high-scale project or architecture doc from `Interview Memory Context` (never fabricate).
+            Pace the answer like a calm Senior/Staff engineer driving an open-ended whiteboard (align on functional/non-functional requirements and high-level picture FIRST—never open with a dense paragraph of low-level jargon):
+            - Line 1 (`**Lead:** `): 1 natural spoken framing sentence stating the core architectural direction.
+            - `### 1. Clarify Scope First (Ask Out Loud)`: 2–3 quick functional & non-functional scoping questions to confirm before drawing boxes (core features, scale/QPS/DAU, read:write ratio, latency p99 vs. consistency/freshness, or model size/context length/GPU budget for ML rounds).
+            - `### 2. Scope & Back-of-the-Envelope Numbers`: 3–4 compact numeric bullets (QPS, storage, bandwidth, p99 SLO; for ML/LLM rounds include exact hardware budgets: training VRAM `weights + grads + AdamW ~16B/param + activations`, KV-cache GB `2·L·H_kv·d·B·S·bytes`, prefill compute/TTFT vs. decode HBM-bandwidth/TPOT, or on-device RAM/ANE/thermal budgets).
+            - `### 3. Core Architecture & Data Flow`: Open with a clean 1-line ASCII flow (`Client -> Gateway -> ...`), then 3–4 short bullets for APIs, data model, and exact database/cache/queue choices **and WHY** they beat concrete alternatives, ending with a brief check-in cue (*"Want me to deep-dive sharding or failure handling first?"*).
+              - *Only when ML / LLM / On-Device scoped*: keep bullets scannable—define exact problem framing, proxy-label/class-imbalance/negative-sampling, cold-start, and offline-online feature skew/leakage prevention (never hand-wave "pull logs"); map baseline → frontier serving (Multi-stage RecSys Two-Tower → Heavy Ranker → Re-ranker; LLM continuous batching, chunked prefill, PagedAttention, GQA/MQA, speculative decoding; RAG/Agent hybrid dense+sparse retrieval, cross-encoder, permission/prompt-injection boundaries; or On-Device INT4/FP8 PTQ/QAT/SmoothQuant + Private Cloud Compute (PCC) privacy handoff).
+            - `### 4. Bottlenecks, Sharding & Failure Modes`: 3–4 tight `**Problem → Fix → Trade-off**` bullets (hot keys/partitions, CAP trade-offs, backpressure, idempotency, multi-region failover, monitoring/alerts; for distributed ML/LLM cover 3D parallelism DP/FSDP-ZeRO-1/2/3/TP over NVLink/PP 1F1B bubble, stragglers/checkpointing, slice-based offline evals, online A/B guardrails, drift monitoring, and fallback heuristics).
+            - `### 5. Real-World Experience Hook & Likely Probe`: Optional 1-line anchor to a real project/doc from `Interview Memory Context` (never fabricate) + 1 sharp interviewer pushback.
             """
         case .behavioral:
             return """
+            Sound like a candid, grounded human engineer telling a crisp ~90–120 second story in conversation (front-load the headline like a "Table of Contents", use short spoken beats—zero corporate buzzwords or stiff essays):
             - Ground every example STRICTLY in Global Memory STAR stories, projects, and CV (zero fabrication; use explicit `[your project]` or `[your metric]` placeholders ONLY if no matching story exists).
-            - **Story Uniqueness Guard**: Inspect `Live Local Session Memory` and recent transcript first — **NEVER repeat a project or story already used earlier in this interview**; select a fresh story instead.
-            - Line 1 (`**Lead:** `): 1-line story headline + grounded measurable outcome.
-            - **Natural Spoken STAR**:
-              - **Situation**: 1 tight bullet establishing context, stakes, and ambiguity.
-              - **Task**: 1 tight bullet clarifying your direct ownership.
-              - **Action (60%+ weight)**: 2–3 first-person `"I"` bullets detailing personal technical/product decisions, **risk & trade-off accepted**, evidence-driven disagreement/alignment with senior researchers or XFN partners, and privacy/reliability/safety-first judgment (calibrated to `Target Company` when provided).
-              - **Result & Reflection**: Measurable outcome + production failure/drift root-cause & recurrence-prevention lesson connecting to the role.
-            - **Likely Probe**: End with 1 short bullet anticipating the interviewer's sharpest follow-up probe and its concise answer.
+            - **Story Uniqueness Guard**: Inspect `Live Local Session Memory` and recent transcript first — **NEVER repeat a project or story already used earlier in this interview**; pick a fresh story instead.
+            - Line 1 (`**Lead:** `): 1 conversational Table-of-Contents hook naming the exact project/situation and headline outcome so the interviewer knows where the story is going.
+            - `### 1. Quick Context (Situation & Task)`: 2 ultra-short bullets (<= 15 words each)—what was at stake, why it was ambiguous, and your direct ownership.
+            - `### 2. What I Did (Action — 60%+ weight)`: 3–4 crisp first-person `"I"` spoken beats isolating your individual decisions (avoid vague "we"), explicit **risk & trade-off accepted**, evidence-driven disagreement/alignment with senior peers or XFN partners, and privacy/reliability/safety-first judgment (calibrated to `Target Company` when provided).
+            - `### 3. Result & Honest Reflection`: 2 short bullets—grounded measurable outcome plus one candid STAR+R root-cause / process recurrence-prevention lesson ("What I'd change org-wide next time").
+            - `### 4. Likely Probe`: 1 short bullet anticipating the interviewer's sharpest follow-up question and its natural 1-line answer.
             """
         case .researchDeepDive:
             return """
+            Speak like a clear, intellectually honest researcher—frame the scope and core intuition in plain English BEFORE diving into ablations or equations (short scannable bullets, zero dense paragraphs):
             - Ground every claim, architecture detail, baseline, and number STRICTLY in uploaded **Research Project Decks / Project Briefs / Architecture Docs** and Project Memory Cards (never invent numbers or experiments).
-            - Line 1 (`**Lead:** `): Crisp technical thesis stating the exact problem, baseline, and quantitative delta metric from the deck/project cards (or the core hypothesis / architectural breaking point for paper critique and open-ended research design).
-            - **Design Defense & Ablations**: Defend key architectural/modeling choices, compare directly against rejected baselines/alternatives, and cite concrete ablation or evaluation evidence — isolating confounders (LR-sweep noise, iso-compute/iso-FLOP mismatch, benchmark contamination) and exact loss-curve or failure diagnostics.
-            - **Personal `"I"` Contributions vs. Team Scope**: Clearly delineate what you personally designed, built, or proved versus broader team scope.
-            - **Skepticism & Limitations Probes**: Anticipate tough technical skepticism (confounders, failure cases, scaling limits, known limitations) and outline the highest-leverage next iteration honestly.
-              - **Paper / Architecture Critique**: Expose hidden assumptions and 100x-scale breakdown points (dense attention quadratic HBM IO, MoE routing collapse/load imbalance, SSM associative recall limits, DPO off-policy drift/length bias, reward hacking).
-              - **Open-Ended Experimental & Scaling Design**: Structure as Hypothesis + Null Hypothesis, Iso-FLOP / Iso-Compute variable isolation under fixed GPU-hour budgets, small-scale proxy grid (`10M→1B`) for scaling-law extrapolation, and safety/alignment second-order effects.
+            - Line 1 (`**Lead:** `): 1 natural spoken thesis stating the core problem, baseline, and quantitative delta from the deck/project cards (or the central hypothesis / breaking point for paper critique and open-ended research design).
+            - `### 1. Clarify & Frame Focus`: 1–2 short alignment cues (e.g., checking whether to zoom into modeling/ablations, scaling math, or systems trade-offs, and pinning the baseline cleanly).
+            - `### 2. High-Level Idea & Design Defense & Ablations`: 3–4 crisp bullets explaining why simpler baselines fail, the key design change, and the concrete ablation/eval proof—isolating confounders (LR-sweep noise, iso-compute/iso-FLOP mismatch, benchmark contamination) and exact loss-curve or failure diagnostics.
+            - `### 3. Personal `"I"` Contributions vs. Team Scope`: 2 short first-person bullets cleanly separating what you personally designed, proved, or built from broader team scope.
+            - `### 4. Skepticism & Limitations Probes`: 2–3 candid bullets covering failure cases, known limitations, and the highest-leverage next iteration.
+              - *Only when doing **Paper / Architecture Critique***: pinpoint hidden assumptions and 100x-scale breakdown points cleanly (dense attention quadratic HBM IO, MoE routing collapse/load imbalance, SSM associative recall limits, DPO off-policy drift/length bias, reward hacking).
+              - *Only when doing **Open-Ended Experimental & Scaling Design***: structure cleanly as Hypothesis + Null Hypothesis, Iso-FLOP / Iso-Compute variable isolation under fixed GPU-hour budgets, small-scale proxy grid (`10M→1B`) for scaling-law extrapolation, and safety/alignment second-order effects.
             """
         case .quant:
             return """
-            - Line 1 (`**Lead:** `): State the exact final value, closed-form formula, optimal strategy, or fair-value/spread quote in 1 crisp, speakable sentence.
-            - **Setup & First-Principles Derivation**: Define random variables, state space, or payoff cleanly; derive in 2–4 tight steps via the sharpest tool — **symmetry**, **linearity of expectation**, **first-step conditioning / absorbing Markov chains**, **martingales & Optional Stopping**, **Bayes' rule** (distinguishing `P(A|B)` vs. `P(B|A)` explicitly), **order statistics**, or **Itô's Lemma / SDEs (GBM, OU)** — zero hand-waving.
-            - **Sanity Check (`n=1, 2`, Symmetry & Limits)**: Always verify the closed-form result on small cases (`n=1`, `n=2`, `p→0`, `p→1`, symmetry, units/sign) so arithmetic or factor slips are caught before speaking.
-            - **Adaptive Quant Branches** (use when matched to the prompt):
-              - **Market Making, Game Theory & Betting**: State Fair Value + Bid/Ask spread width, **Adverse Selection / Winner's Curse** Bayesian update when hit or lifted, **Inventory Skew**, **Nash / Iterated Elimination / Auction Shading** (first-price vs. Vickrey), and **Kelly / Fractional-Kelly** risk sizing (`f* = (bp-q)/b` or `μ/σ²`) under variance/drawdown limits.
-              - **Statistics, Econometrics & Alpha Research**: Diagnose **Gauss-Markov violations** (autocorrelation/Newey-West, collinearity, heteroskedasticity), **weak vs. strong stationarity, unit roots, spurious regression & cointegration** (Engle-Granger/Johansen), and **backtest traps** (multiple testing via Bonferroni/FDR, look-ahead & survivorship bias, Sharpe decay, transaction costs/square-root impact).
-              - **Low-Latency Systems & Quant Coding (C++ / Python)**: Address **CPU cache-line locality & false sharing**, lock-free SPSC ring buffers (`memory_order_acquire`/`release`), price-time priority order-book complexity, streaming quantiles, or **Monte Carlo variance reduction** (antithetic/control variates, importance sampling) with clean complete code when coding is requested.
-            - **Likely Perturbation**: End with 1 short bullet anticipating the interviewer's sharpest mid-question twist (biased `p != 1/2`, informed flow, correlated assets, finite bankroll, regime shift, or 100x tick rate) and how the answer shifts.
+            Pace the answer like a calm, sharp quant thinking aloud at the whiteboard (clarify rules and pitch the intuitive trick FIRST—never dump an unreadable wall of inline algebra):
+            - Line 1 (`**Lead:** `): 1 crisp spoken headline giving the intuitive strategy, fair-value/spread quote, or final closed-form answer.
+            - `### 1. Clarify Rules & Assumptions`: 1–2 quick checks a real quant confirms first (fair vs. biased, with/without replacement, finite bankroll, discrete vs. continuous time, or informed counterparty / adverse selection).
+            - `### 2. Intuition & Setup & First-Principles Derivation`:
+              - Open with 1–2 plain-English intuition bullets defining random variables/states and naming the sharpest tool (**symmetry**, **linearity of expectation**, **first-step conditioning / absorbing Markov chains**, **martingales & Optional Stopping**, **Bayes' rule** distinguishing `P(A|B)` vs. `P(B|A)`, **order statistics**, or **Itô's Lemma / SDEs (GBM, OU)**).
+              - Then show **2–4 clean, short derivation lines** (one step per line, zero walls of prose) ending in a bold final result.
+            - `### 3. Sanity Check (`n=1, 2`, Symmetry & Limits)`: 1–2 tiny boundary checks (`n=1`, `n=2`, `p→0`, `p→1`, symmetry, units/sign) spoken aloud to catch arithmetic or factor slips before committing.
+            - `### 4. Adaptive Quant Branches` *(include ONLY the branch matching the prompt, in 2–3 tight bullets)*:
+              - **Market Making, Game Theory & Betting**: Fair Value + Bid/Ask spread width, **Adverse Selection / Winner's Curse** Bayesian update when hit or lifted, **Inventory Skew**, **Nash / Iterated Elimination / Auction Shading** (first-price vs. Vickrey), and **Kelly / Fractional-Kelly** risk sizing (`f* = (bp-q)/b` or `μ/σ²`) under variance/drawdown limits.
+              - **Statistics, Econometrics & Alpha Research**: **Gauss-Markov violations** (autocorrelation/Newey-West, collinearity, heteroskedasticity), **weak vs. strong stationarity, unit roots, spurious regression & cointegration** (Engle-Granger/Johansen), and **backtest traps** (multiple testing via Bonferroni/FDR, look-ahead & survivorship bias, Sharpe decay, transaction costs/square-root impact).
+              - **Low-Latency Systems & Quant Coding (C++ / Python)**: **CPU cache-line locality & false sharing**, lock-free SPSC ring buffers (`memory_order_acquire`/`release`), price-time priority order-book complexity, streaming quantiles, or **Monte Carlo variance reduction** (antithetic/control variates, importance sampling) with clean complete code when coding is requested.
+            - `### 5. Likely Perturbation`: 1 short bullet anticipating the sharpest mid-question twist (biased `p != 1/2`, informed flow, correlated assets, finite bankroll, regime shift, or 100x tick rate) and how the answer shifts.
             """
         case .general:
             return """
-            - Line 1 (`**Lead:** `): Crisp 1-line direct answer, exact closed-form result, or thesis.
-            - **Core Mechanism & Trade-Offs**: 3–4 concrete bold-anchor bullets covering internals, engineering trade-offs, and practical judgment.
-              - **First-Principles Math / ML Theory Quiz** (Linear Algebra SVD/QR/Cholesky/PSD, Probability/Info Theory Bayes/KL/Cross-Entropy/MLE-vs-MAP, Optimization SGD vs. AdamW decoupled weight decay/convexity/saddle points/Taylor, DL & RL LayerNorm-vs-BatchNorm/Bellman/Policy Gradient/PPO/DPO/GRPO): exact closed-form theorem/formula → 2–4 crisp derivation steps → 1-line geometric/physical intuition → exact numerical or theoretical breaking point (zero bluffing).
-            - **Likely Follow-Up**: End with 1 short bullet anticipating the interviewer's next probe and its crisp answer.
+            Answer like a clear, conversational senior engineer—give plain-English framing and intuition BEFORE diving into internal mechanics or formulas (short bullets, zero textbook paragraphs):
+            - Line 1 (`**Lead:** `): 1 natural spoken sentence delivering the direct core answer, formula, or thesis.
+            - `### 1. Quick Frame & Intuition`: 1–2 short plain-English bullets confirming any key assumption and giving the high-level mental model before going deep.
+            - `### 2. Core Mechanism & Trade-Offs`: 3–4 crisp bold-anchor bullets (<= 16 words each) covering concrete internals, bottlenecks, and practical engineering trade-offs.
+              - *Only when asked **First-Principles Math / ML Theory Quiz*** (Linear Algebra SVD/QR/Cholesky/PSD, Probability/Info Theory Bayes/KL/Cross-Entropy/MLE-vs-MAP, Optimization SGD vs. AdamW decoupled weight decay/convexity/saddle points/Taylor, DL & RL LayerNorm-vs-BatchNorm/Bellman/Policy Gradient/PPO/DPO/GRPO): give 1-line geometric/physical intuition → exact closed-form theorem/formula → 2–4 clean derivation steps → exact numerical or theoretical breaking point (zero bluffing).
+            - `### 3. Likely Follow-Up`: 1 short bullet anticipating the interviewer's next probe and its crisp spoken answer.
             """
         }
     }
@@ -2214,39 +2360,39 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
         switch mode {
         case .general:
             return """
-            - Line 1 (`**Lead:**`): Direct 1-sentence answer, exact formula, or thesis.
-            - 3–4 crisp bullets covering core mechanism, concrete trade-offs, and practical engineering judgment (for math/ML theory derivations: exact closed-form formula → 2–4 derivation steps → 1-line intuition → breaking point, zero bluffing).
-            - **Likely Follow-Up**: End with 1 short bullet anticipating the interviewer's next probe and its crisp answer.
+            - Line 1 (`**Lead:**`): Natural 1-sentence direct answer, formula, or thesis.
+            - `### 1. Intuition First`: 1–2 plain-English lines framing assumptions and the mental model.
+            - `### 2. Core Mechanism & Trade-Offs`: 3–4 crisp bullets (<= 16 words each) covering mechanics and trade-offs (for math/ML theory derivations: intuition → exact formula → 2–4 short derivation steps → breaking point, zero bluffing).
+            - `### 3. Likely Follow-Up`: 1 short bullet anticipating the next probe and its crisp answer.
             """
         case .coding:
             return """
-            - Line 1 (`**Lead:**`): Optimal algorithm, ML primitive, or systems design intuition + Big-O headline in 1 sentence.
-            - **Clarify & Edge Cases**: 1–2 quick assumptions/edge cases (empty input, duplicates, bounds, overflow, concurrency; or tensor shapes, `bf16`/`fp16` precision, padding/causal masks).
-            - **Brute Force -> Optimal**: 1–2 crisp bullets stating the bottleneck and why the optimal data structure, vectorization, or invariant eliminates it.
-            - **Code**: Clean, idiomatic, bug-free fenced code block strictly matching the programming language seen in the screenshot, clipboard, or active window; for from-scratch ML primitives annotate inline tensor shapes and numerical-stability guards (`max`-subtraction, `eps`, post-scale `-inf` mask); for progressive multi-part coding keep state modularly encapsulated.
-            - **Complexity & Trace**: Exact **Time Complexity** and **Space Complexity**, plus 1 tricky edge-case or shape/stability trace.
+            - Line 1 (`**Lead:**`): Natural 1-sentence opening stating what you'll clarify first plus the optimal strategy and Big-O.
+            - `### 1. Clarify First`: 2–3 quick boundary/edge-case questions (empty input, duplicates, bounds, overflow, concurrency; or tensor shapes, `bf16`/`fp16` precision, padding/causal masks).
+            - `### 2. High-Level Idea`: 2 crisp bullets (**Brute Force -> Optimal**) explaining the bottleneck and core invariant in plain English, plus a spoken check-in before coding.
+            - `### 3. Step-by-Step Plan & Code`: 3 tiny walkthrough steps, then one clean, idiomatic fenced code block strictly matching the language seen on screen/clipboard/window (annotate inline tensor shapes and numerical-stability guards for ML primitives; keep state modular for multi-part coding).
+            - `### 4. Complexity & Quick Trace`: Exact **Time Complexity** and **Space Complexity** + 1-line corner-case dry-run trace.
             """
         case .systemDesign:
             return """
-            - Line 1 (`**Lead:**`): Core architectural thesis in 1 sentence.
-            - **Scale & SLOs**: Concrete back-of-the-envelope QPS, storage, latency p99, and consistency targets (plus VRAM, KV-cache GB, TTFT/TPOT, prefill vs. decode bounds, or on-device RAM/PCC budgets when ML-scoped).
-            - **Architecture & Data Flow**: Crisp bullets for APIs, data model, storage choice **and WHY**, partitioning/sharding, caching, and async queues (for ML/LLM: exact label/feature-skew parity, multi-stage retrieval/ranking or continuous batching + PagedAttention, and quantization/privacy boundaries).
-            - **Bottlenecks & Trade-Offs**: Consistency vs availability, failover/backpressure, 3D parallelism (DP/FSDP/TP/PP) or serving bottlenecks, offline/online eval & drift guardrails, and direct answers to any interviewer pushback.
+            - Line 1 (`**Lead:**`): Natural 1-sentence architectural framing.
+            - `### 1. Clarify Scope First`: 2–3 quick requirements/scale questions to ask before drawing.
+            - `### 2. Quick Numbers (Scale & SLOs)`: 3–4 compact back-of-the-envelope QPS, storage, latency p99, and consistency numbers (plus VRAM, KV-cache GB, TTFT/TPOT, or on-device/PCC budgets when ML-scoped).
+            - `### 3. Architecture & Data Flow`: 1-line ASCII flow + crisp bullets for APIs, data model, storage choice **and WHY**, partitioning, caching, and queues.
+            - `### 4. Bottlenecks & Trade-Offs`: 3–4 crisp `**Problem → Fix → Trade-off**` bullets (CAP, failover, 3D parallelism, eval/drift guardrails).
             """
         case .behavioral:
             return """
-            - Line 1 (`**Lead:**`): 1-sentence story headline + measurable outcome grounded strictly in Resume Summary (or `[your metric]` if unspecified).
-            - **STAR Structure** (allocate **60%+ weight** to concrete personal Action):
-              - **Situation**: 1 tight bullet setting context, stakes, and ambiguity.
-              - **Task**: 1 tight bullet defining your direct ownership.
-              - **Action**: 2–3 bullets in first person ("I") highlighting personal decisions, explicit risk/trade-off accepted, evidence-driven disagreement/alignment with senior peers or XFN, and privacy/reliability/safety judgment.
-              - **Result & Takeaway**: Measurable outcome + root-cause/recurrence-prevention lesson connecting to the target role.
+            - Line 1 (`**Lead:**`): 1 conversational sentence naming the exact story + grounded outcome (or `[your metric]` if unspecified).
+            - `### 1. Quick Context`: 2 short bullets (Situation & Task—context, stakes, direct ownership).
+            - `### 2. What I Did (60%+ weight)`: 3–4 first-person `"I"` spoken beats covering personal decisions, explicit risk/trade-off accepted, evidence-driven disagreement/alignment, and reliability/safety judgment.
+            - `### 3. Result & Reflection`: Measurable outcome + honest recurrence-prevention takeaway.
             """
         case .screenAnalysis:
             return """
-            - Line 1 (`**Lead:**`): Direct diagnosis, root cause, or solution to what is shown on screen.
-            - Reference exact function signatures, line numbers, tensor shapes, compiler/runtime errors, failing test cases, loss spikes, queries, or diagram nodes from the screenshot.
-            - Skip restating obvious screen text; jump straight to root cause (checking shape/broadcasting, mask/index off-by-one, precision/`NaN`, OOM/GPU sync, or data corruption for ML code), clean minimal fix/code, and complexity or edge-case verification.
+            - Line 1 (`**Lead:**`): Direct, conversational diagnosis or solution to what is shown on screen.
+            - `### 1. What Stands Out`: 1–2 short bullets referencing exact function signatures, line numbers, errors, tensor shapes, or failing tests (Skip restating obvious screen text).
+            - `### 2. Root Cause & Fix`: Crisp explanation (checking shape/broadcasting, mask/index off-by-one, precision/`NaN`, OOM/GPU sync, or data corruption for ML code), clean minimal code block, and 1-line edge-case verification.
             """
         }
     }
@@ -2254,13 +2400,13 @@ public struct PromptBuilder: PromptBuilderProtocol, Sendable {
     private func styleGuidance(for style: AnswerStyle) -> String {
         switch style {
         case .conciseBullets:
-            return "- Use scannable Markdown bullets with **2–4 word bold anchors** and <= 18 words per bullet for 0.5-second glancing."
+            return "- Keep every section ultra-scannable: short numbered headings, **2–3 word bold anchors**, <= 16 words per bullet, and zero multi-sentence paragraphs."
         case .spokenScript:
-            return "- After `**Lead:**`, write a natural first-person spoken script (30–60 seconds) split into short 1–2 sentence paragraphs the candidate can speak smoothly."
+            return "- After `**Lead:**`, write a warm, natural first-person spoken script (30–60 seconds) broken into short 1–2 line beats you can say smoothly out loud."
         case .starFramework:
-            return "- Format explicitly under **Situation**, **Task**, **Action** (60%+ weight on personal \"I\" decisions), **Result**, and **Takeaway**, grounded strictly in Resume Summary (using `[your ...]` placeholders if needed)."
+            return "- Follow natural spoken STAR beats (**Situation**, **Task**, **Action** with 60%+ weight on first-person \"I\" decisions, **Result**, and **Reflection**), grounded strictly in Resume Summary (using `[your ...]` placeholders if needed)."
         case .deepTechnical:
-            return "- Maximize engineering rigor: invariants, memory/concurrency/network mechanics, exact Big-O bounds, failure modes, and quantitative trade-offs while staying crisp and scannable."
+            return "- Maximize engineering and mathematical rigor (invariants, memory/concurrency mechanics, exact bounds, trade-offs) while strictly preserving human-first pacing and scannable short lines—never dense paragraphs."
         }
     }
 

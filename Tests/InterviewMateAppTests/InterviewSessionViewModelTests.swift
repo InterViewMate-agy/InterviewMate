@@ -269,8 +269,8 @@ final class InterviewSessionViewModelTests: XCTestCase {
 
         let captureGate1 = AsyncGate()
         harness.screenCapture.setNextSingleShotBytes(TestMediaFixture.tinyJPEG)
-        // Gate ONLY the 1600px captureScreenAndSolve() call, allowing 1440px stageScreenshot() to run immediately!
-        harness.screenCapture.setCaptureGate(captureGate1, forMaxWidth: 1600)
+        // Gate ONLY the 2048px captureScreenAndSolve() call, allowing 1600px stageScreenshot() to run immediately!
+        harness.screenCapture.setCaptureGate(captureGate1, forMaxWidth: 2048)
 
         let solveTask = Task { @MainActor in
             await vm.captureScreenAndSolve()
@@ -294,7 +294,7 @@ final class InterviewSessionViewModelTests: XCTestCase {
 
         // Part B: Newer trigger bumps requestEpoch and preempts stale suspended captureScreenAndSolve()
         let captureGate2 = AsyncGate()
-        harness.screenCapture.setCaptureGate(captureGate2, forMaxWidth: 1600)
+        harness.screenCapture.setCaptureGate(captureGate2, forMaxWidth: 2048)
         vm.stagedScreenshots.removeAll()
 
         let staleSolveTask = Task { @MainActor in
@@ -1633,6 +1633,329 @@ final class InterviewSessionViewModelTests: XCTestCase {
         XCTAssertEqual(vm.settings.includeClipboardContext, origClip)
         XCTAssertEqual(vm.settings.includeActiveWindowContext, origWin)
         XCTAssertNil(vm.activeSession)
+
+        await vm.shutdown()
+    }
+
+    // MARK: - 14. Gemini 4 KV-Cache Prefix Warm-Up, Branching, Follow-Up Chaining & Helium Alias Match
+
+    func testEnterInterviewModeWarmsPrefixCacheBranchesFreshTurnsAndChainsFollowUps() async throws {
+        // Default setting keeps KV-cache Interactions prefill OFF for lowest live TTFT (~1.7s)
+        XCTAssertFalse(AppSettings.default.enablePrefixCachePrefill)
+
+        var settings = AppSettings.default
+        settings.enableModeAwareModelRouting = false
+        settings.selectedModelID = "gemini-4-helium"
+        settings.enableAsyncLiveMemoryUpdates = false
+        settings.enablePrefixCachePrefill = true
+        let harness = ViewModelTestHarness(settings: settings, enableAutomaticPrefixWarmUp: true)
+        let vm = harness.viewModel
+
+        // Populate rich CV + Research Deck + Prep Brief (>= 2,400 est. tokens) so warm-up activates
+        let richCV = String(
+            repeating: "Senior Staff ML Infrastructure Engineer: disaggregated prefill/decode H100 clusters, FP8 KV-cache quantization, RadixAttention consistent hashing, multi-region Raft ledger at 85k TPS. ",
+            count: 25
+        )
+        let richDeck = String(
+            repeating: "Research Deck Slide: layer-pipelined GPUDirect RDMA over 400Gbps InfiniBand cuts p99 TTFT from 1420ms to 290ms while preserving 79% KV-cache prefix reuse across 512 GPU nodes. ",
+            count: 15
+        )
+        _ = vm.upsertContextDocument(kind: .cvResume, title: "Staff CV", filename: "cv.pdf", extractedText: richCV)
+        _ = vm.upsertContextDocument(kind: .researchDeck, title: "Serving Deck", filename: "deck.pdf", extractedText: richDeck)
+        var session = vm.createSession(company: "FrontierAI", role: "Staff ML Infra", roundMode: .systemDesign, jd: "LLM inference at scale")
+        session.prepBrief = PrepBrief(
+            topicCheatsheets: [
+                TopicCheatsheet(
+                    topic: "Disaggregated Prefill vs Decode",
+                    keyAngles: ["Prefill compute-bound vs decode HBM3 bandwidth-bound", "Layer-pipelined GPUDirect RDMA"],
+                    pitfallsToAvoid: ["Hot prefix worker saturation"]
+                )
+            ],
+            customPrepNotes: String(repeating: "Anchor every design trade-off in H100 FLOPs vs 3.35 TB/s HBM3 bandwidth. ", count: 12)
+        )
+        vm.activeSession = session
+        await vm.flushPendingSaves()
+
+        harness.geminiClient.setGenerateHandler { request, _ in
+            XCTAssertTrue(request.preferInteractionsAPI)
+            XCTAssertNil(request.previousInteractionID)
+            XCTAssertEqual(request.modelID, "gemini-4-helium")
+            XCTAssertEqual(request.maxOutputTokens, 128)
+            XCTAssertEqual(request.thinkingLevel, .low)
+            return GeminiResponse(
+                text: "OK",
+                finishReason: "STOP",
+                usage: GeminiUsage(promptTokenCount: 4500, candidatesTokenCount: 2, totalTokenCount: 4502, cachedContentTokenCount: 0),
+                modelVersion: "gemini-helium",
+                interactionID: "v1_warmup_anchor"
+            )
+        }
+
+        let turnCounter = OSAllocatedUnfairLock(initialState: 0)
+        harness.geminiClient.setStreamHandler { request, _ in
+            let n = turnCounter.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            return AsyncThrowingStream { cont in
+                cont.yield(
+                    GeminiStreamChunk(
+                        textDelta: "**Lead:** Answer \(n)",
+                        finishReason: "STOP",
+                        usage: GeminiUsage(
+                            promptTokenCount: 4700 + n * 100,
+                            candidatesTokenCount: 80,
+                            totalTokenCount: 4780 + n * 100,
+                            cachedContentTokenCount: 2500 + n * 100
+                        ),
+                        // Real Gemini 4 API reports "gemini-helium" when serving "gemini-4-helium"
+                        modelVersion: "gemini-helium",
+                        interactionID: "v1_turn_\(n)"
+                    )
+                )
+                cont.finish()
+            }
+        }
+
+        await vm.enterInterviewMode(preset: .systemDesign)
+        let warmed = await waitUntil { vm.isPrefixCacheWarmed }
+        XCTAssertTrue(warmed, "enterInterviewMode must silently prefill the static system prefix into KV cache")
+        XCTAssertEqual(harness.geminiClient.recordedGenerateRequests.count, 1)
+
+        // Turn 1: fresh question branches from clean warm-up anchor
+        await vm.submitQuickQuestion("Explain disaggregated prefill vs decode", forceStandalone: true)
+        let turn1Done = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 1 }
+        XCTAssertTrue(turn1Done)
+
+        let req1 = try XCTUnwrap(harness.geminiClient.recordedStreamRequests.first)
+        XCTAssertTrue(req1.preferInteractionsAPI)
+        XCTAssertEqual(req1.previousInteractionID, "v1_warmup_anchor")
+        XCTAssertFalse(req1.historyAnchoredByPreviousInteraction)
+        XCTAssertEqual(vm.answers.first?.interactionID, "v1_turn_1")
+        XCTAssertNil(
+            vm.answers.first?.fallbackNotice,
+            "Served modelVersion 'gemini-helium' must match requested 'gemini-4-helium' with no false fallback notice"
+        )
+        XCTAssertEqual(vm.lastCachedTokenCount, 2600)
+        XCTAssertEqual(vm.lastPromptTokenCount, 4800)
+
+        // Turn 2: follow-up chains directly onto Turn 1's interactionID with server-anchored history
+        await vm.submitQuickQuestion("How do you bound KV transfer latency over RDMA?", forceStandalone: false)
+        let turn2Done = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 2 }
+        XCTAssertTrue(turn2Done)
+
+        let req2 = try XCTUnwrap(harness.geminiClient.recordedStreamRequests.dropFirst(1).first)
+        XCTAssertTrue(req2.preferInteractionsAPI)
+        XCTAssertEqual(req2.previousInteractionID, "v1_turn_1")
+        XCTAssertTrue(req2.historyAnchoredByPreviousInteraction)
+        XCTAssertEqual(vm.answers.first?.interactionID, "v1_turn_2")
+
+        // Turn 3: unrelated standalone question branches back from clean warm-up anchor (NOT Turn 2)
+        await vm.submitQuickQuestion("Design a distributed rate limiter", forceStandalone: true)
+        let turn3Done = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 3 }
+        XCTAssertTrue(turn3Done)
+
+        let req3 = try XCTUnwrap(harness.geminiClient.recordedStreamRequests.dropFirst(2).first)
+        XCTAssertEqual(req3.previousInteractionID, "v1_warmup_anchor")
+        XCTAssertFalse(req3.historyAnchoredByPreviousInteraction)
+
+        // Exiting to Maintenance clears warm-up anchor & telemetry
+        await vm.confirmExitToMaintenanceMode()
+        XCTAssertFalse(vm.isPrefixCacheWarmed)
+        XCTAssertNil(vm.lastCachedTokenCount)
+        XCTAssertNil(vm.lastPromptTokenCount)
+
+        // Lean preset (`.leetcode`, Global Memory + Prep Brief disabled, < 2,400 est. tokens) skips unproductive warm-up
+        let generateCountBeforeLeetCode = harness.geminiClient.recordedGenerateRequests.count
+        await vm.enterInterviewMode(preset: .leetcode)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(
+            harness.geminiClient.recordedGenerateRequests.count,
+            generateCountBeforeLeetCode,
+            "Short static preambles below Gemini 4's KV-cache threshold must skip unproductive background warm-up"
+        )
+        XCTAssertFalse(vm.isPrefixCacheWarmed)
+
+        // Setting is strictly locked inside Interview Mode
+        vm.setEnablePrefixCachePrefill(false)
+        XCTAssertTrue(vm.settings.enablePrefixCachePrefill, "setEnablePrefixCachePrefill must no-op inside Locked Interview Mode")
+
+        // Turning the toggle OFF in Maintenance disables warm-up & uses lowest-latency streamGenerateContent
+        await vm.confirmExitToMaintenanceMode()
+        vm.setEnablePrefixCachePrefill(false)
+        XCTAssertFalse(vm.settings.enablePrefixCachePrefill)
+
+        let generateCountWithToggleOff = harness.geminiClient.recordedGenerateRequests.count
+        await vm.enterInterviewMode(preset: .systemDesign)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(
+            harness.geminiClient.recordedGenerateRequests.count,
+            generateCountWithToggleOff,
+            "Background KV-cache warm-up must stay skipped when enablePrefixCachePrefill is false"
+        )
+        await vm.submitQuickQuestion("Design a distributed cache", forceStandalone: true)
+        let offTurnDone = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 4 }
+        XCTAssertTrue(offTurnDone)
+        let offReq = try XCTUnwrap(harness.geminiClient.recordedStreamRequests.last)
+        XCTAssertFalse(offReq.preferInteractionsAPI, "With toggle OFF, requests must stay on lowest-latency :streamGenerateContent")
+        XCTAssertNil(offReq.previousInteractionID)
+
+        await vm.shutdown()
+    }
+
+    // MARK: - 15. Human Processing Time: Content-Aware Expanded HUD Dwell Scaling
+
+    func testExpandedHUDAutoRecedeScalesWithHumanProcessingTimeForMultiStageAnswers() async throws {
+        var settings = AppSettings.default
+        settings.enableAsyncLiveMemoryUpdates = false
+        settings.ambient.presenceStyle = .ambientAutoExpand
+        settings.ambient.ghostDimEnabled = true
+        settings.ambient.ghostDimDelaySeconds = 4.0
+        settings.ambient.autoRecedeEnabled = true
+        settings.ambient.autoRecedeDelaySeconds = 8.0
+        let harness = ViewModelTestHarness(settings: settings)
+        let vm = harness.viewModel
+        vm.ambientTimingScale = 0.015 // 8s base -> 120ms, ~90s human dwell -> ~1.35s
+
+        let richStagedAnswer = """
+        **Lead:** First I'll confirm input bounds and negative numbers, then solve this in O(n) with a prefix-sum map.
+
+        ### 1. Clarify First (Ask Out Loud)
+        - **Negatives/Zeros?** Can `nums` include negative numbers or zeros?
+        - **Empty Input?** Return `0` when empty or no subarray sums to `k`?
+
+        ### 2. High-Level Idea (15s Pitch)
+        - **Brute Force:** Check every subarray in O(n^2) time.
+        - **Optimal:** Track running sum and earliest index in a hash map for O(n) time, O(n) space.
+        - **Check-In:** Does this O(n) approach sound good before I code?
+
+        ### 3. Step-by-Step Plan
+        1. Seed map with `{0: -1}` for subarrays starting at index 0.
+        2. Update `running` and check `running - k` in map.
+        3. Record only the first index of each prefix sum.
+
+        ### 4. Clean Idiomatic Code
+        ```python
+        def longest_subarray(nums: list[int], k: int) -> int:
+            first_seen = {0: -1}
+            running = 0
+            best = 0
+            for i, x in enumerate(nums):
+                running += x
+                if running - k in first_seen:
+                    best = max(best, i - first_seen[running - k])
+                if running not in first_seen:
+                    first_seen[running] = i
+            return best
+        ```
+
+        ### 5. Dry-Run & Likely Follow-Ups
+        - **Trace:** `nums=[1, -1, 5, -2, 3], k=3` gives length 4 at index 3.
+        - **Twist:** All-positive input enables an O(1)-space sliding window.
+        """
+
+        harness.geminiClient.setStreamHandler { request, _ in
+            AsyncThrowingStream { cont in
+                cont.yield(
+                    GeminiStreamChunk(
+                        textDelta: richStagedAnswer,
+                        finishReason: "STOP",
+                        modelVersion: request.modelID
+                    )
+                )
+                cont.finish()
+            }
+        }
+
+        await vm.enterInterviewMode(preset: .leetcode)
+        await vm.submitQuickQuestion("Longest subarray with sum k", forceStandalone: true)
+        let generated = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 1 }
+        XCTAssertTrue(generated)
+        XCTAssertEqual(vm.ambientStage, .expanded)
+
+        // Past the 8s base auto-recede window (120ms scaled -> wait 240ms), the HUD MUST STILL remain
+        // expanded because human processing time for a 5-stage coding hint + code is >> 8s!
+        try await Task.sleep(for: .milliseconds(240))
+        XCTAssertEqual(
+            vm.ambientStage,
+            .expanded,
+            "Expanded HUD must NOT auto-collapse past the 8s base timer while a human is still processing a multi-stage coding hint"
+        )
+
+        // Once the full scaled human processing window elapses, it calmly recedes to dormant
+        let recededEventually = await waitUntil(timeoutSeconds: 3.5) { vm.ambientStage == .dormant }
+        XCTAssertTrue(recededEventually, "Expanded HUD should still recede cleanly after the scaled human reading window finishes")
+
+        await vm.shutdown()
+    }
+
+    func testCrossPresetExitClearsInteractionIDAndCancelledStreamNeverCommitsAnchor() async throws {
+        var settings = AppSettings()
+        settings.enableAsyncLiveMemoryUpdates = false
+        settings.enablePrefixCachePrefill = true
+        settings.selectedModelID = "gemini-4-helium"
+        settings.enableModeAwareModelRouting = false
+
+        let harness = ViewModelTestHarness(settings: settings)
+        let vm = harness.viewModel
+
+        harness.geminiClient.setStreamHandler { _, _ in
+            AsyncThrowingStream { cont in
+                cont.yield(
+                    GeminiStreamChunk(
+                        textDelta: "**Lead:** Partition state by tenant hash.",
+                        finishReason: "STOP",
+                        modelVersion: "gemini-helium",
+                        interactionID: "v1_sysdesign_turn_1"
+                    )
+                )
+                cont.finish()
+            }
+        }
+
+        // 1. Run Turn 1 in System Design -> commits completed interactionID
+        await vm.enterInterviewMode(preset: .systemDesign)
+        await vm.submitQuickQuestion("Design multi-tenant rate limiter", forceStandalone: true)
+        let turn1Done = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 1 }
+        XCTAssertTrue(turn1Done)
+        XCTAssertEqual(vm.answers.first?.interactionID, "v1_sysdesign_turn_1")
+
+        // 2. Exit to Maintenance Mode and switch to LeetCode (Zero Global Memory)
+        await vm.confirmExitToMaintenanceMode()
+        XCTAssertNil(vm.answers.first?.interactionID, "Exiting to Maintenance must clear stale server interactionIDs on prior answers")
+        await vm.enterInterviewMode(preset: .leetcode)
+        await vm.submitQuickQuestion("Follow up with edge cases", forceStandalone: false)
+        let turn2Done = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 2 }
+        XCTAssertTrue(turn2Done)
+
+        let leetCodeFollowUp = try XCTUnwrap(harness.geminiClient.recordedStreamRequests.last)
+        XCTAssertNil(
+            leetCodeFollowUp.previousInteractionID,
+            "Follow-up after switching from .systemDesign to .leetcode must NEVER chain onto the prior .systemDesign interactionID"
+        )
+        XCTAssertFalse(leetCodeFollowUp.historyAnchoredByPreviousInteraction)
+
+        // 3. Mid-stream failed Interactions stream must NEVER commit an interactionID onto SuggestedAnswer
+        harness.geminiClient.setStreamHandler { _, _ in
+            AsyncThrowingStream { cont in
+                cont.yield(
+                    GeminiStreamChunk(
+                        textDelta: "**Lead:** Partial output before drop",
+                        finishReason: nil,
+                        modelVersion: "gemini-helium",
+                        interactionID: "v1_should_not_commit"
+                    )
+                )
+                cont.finish(throwing: GeminiClientError.httpError(statusCode: 500, status: "INTERACTION_FAILED", message: "Mid-stream drop"))
+            }
+        }
+        await vm.submitQuickQuestion("Another LeetCode problem", forceStandalone: true)
+        let failedDone = await waitUntil { !vm.isGeneratingAnswer && vm.answers.count == 3 }
+        XCTAssertTrue(failedDone)
+        XCTAssertNil(
+            vm.answers.first?.interactionID,
+            "Mid-stream failed Interactions response must NEVER retain an interactionID"
+        )
 
         await vm.shutdown()
     }

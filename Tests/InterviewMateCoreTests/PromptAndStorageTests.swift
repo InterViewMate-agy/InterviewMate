@@ -69,7 +69,7 @@ final class PromptAndStorageTests: XCTestCase {
         )
         let behavioralPrompt = builder.buildSystemInstruction(context: behavioralCtx)
         XCTAssertTrue(behavioralPrompt.contains("**Lead:** "))
-        XCTAssertTrue(behavioralPrompt.contains("<= 18 words"))
+        XCTAssertTrue(behavioralPrompt.contains("<= 16 words"))
         XCTAssertTrue(behavioralPrompt.contains("Great question!"))
         XCTAssertTrue(behavioralPrompt.contains("It is important to note"))
         XCTAssertTrue(behavioralPrompt.contains("CONVERSATION CONTINUITY"))
@@ -199,8 +199,8 @@ final class PromptAndStorageTests: XCTestCase {
         XCTAssertEqual(followUpReq.messages[2].role, .user)
         XCTAssertEqual(followUpReq.messages[2].attachments, [.jpeg(img1)])
         XCTAssertTrue(followUpReq.messages[2].text?.contains(RefinementPreset.optimize.promptText) == true)
-        XCTAssertTrue(followUpReq.systemInstruction?.contains("Stateful Follow-Up Refinement Rubric") == true)
-        // Inherits coding mode from previousAnswer when context is .general
+        XCTAssertTrue(followUpReq.messages[2].text?.contains("Stateful Follow-Up Refinement Rubric") == true)
+        // Inherits coding mode from previousAnswer when context is .general while keeping systemInstruction immutable for KV cache
         XCTAssertTrue(followUpReq.systemInstruction?.contains("Interview Mode Rubric (Coding)") == true)
 
         // 3. Stateful multi-turn Debug & Fix Refinement Request
@@ -225,12 +225,13 @@ final class PromptAndStorageTests: XCTestCase {
         XCTAssertEqual(debugReq.messages[2].attachments, [.jpeg(img1), .jpeg(img2)])
         XCTAssertTrue(debugReq.messages[2].text?.contains("2 chronological screenshots") == true)
         XCTAssertTrue(debugReq.messages[2].text?.contains(RefinementPreset.debugScreen.promptText) == true)
-        let debugSystem = debugReq.systemInstruction ?? ""
-        XCTAssertTrue(debugSystem.contains("Debug & Fix Rubric"))
-        XCTAssertTrue(debugSystem.contains("What Changed"))
-        XCTAssertTrue(debugSystem.contains("Fixed Code"))
-        XCTAssertTrue(debugSystem.contains("Complexity & Verification"))
-        XCTAssertTrue(debugSystem.contains("CodeDiffEngine"))
+        let debugTurnPrompt = debugReq.messages[2].text ?? ""
+        XCTAssertTrue(debugTurnPrompt.contains("Debug & Fix Rubric"))
+        XCTAssertTrue(debugTurnPrompt.contains("What Changed"))
+        XCTAssertTrue(debugTurnPrompt.contains("Fixed Code"))
+        XCTAssertTrue(debugTurnPrompt.contains("Complexity & Verification"))
+        XCTAssertTrue(debugTurnPrompt.contains("CodeDiffEngine"))
+        XCTAssertEqual(followUpReq.systemInstruction, debugReq.systemInstruction, "Follow-up and debug requests must keep systemInstruction byte-identical for KV-cache prefix reuse")
     }
 
     func testPromptBuilderDetectsQuestionsAndBuildsMultimodalAndDelegatedRequests() {

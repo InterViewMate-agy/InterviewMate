@@ -106,6 +106,16 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
 
     public func generateContent(_ request: GeminiRequest, apiKey: String) async throws -> GeminiResponse {
         let key = try validatedAPIKey(apiKey)
+        let normalizedModelID = try Self.validateModelID(request.modelID)
+
+        if Self.shouldUseInteractionsAPI(for: request, normalizedModelID: normalizedModelID) {
+            return try await performUnaryInteraction(
+                request,
+                normalizedModelID: normalizedModelID,
+                apiKey: key
+            )
+        }
+
         let urlRequest = try buildGenerateURLRequest(request, apiKey: key, streaming: false)
 
         let (data, response) = try await performDataRequest(urlRequest, apiKey: key)
@@ -117,8 +127,40 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
             thoughts: chunk.thoughtDelta,
             finishReason: chunk.finishReason,
             usage: chunk.usage,
-            modelVersion: chunk.modelVersion
+            modelVersion: chunk.modelVersion,
+            interactionID: chunk.interactionID
         )
+    }
+
+    private func performUnaryInteraction(
+        _ request: GeminiRequest,
+        normalizedModelID: String,
+        apiKey: String
+    ) async throws -> GeminiResponse {
+        do {
+            let urlRequest = try buildInteractionsURLRequest(
+                request,
+                normalizedModelID: normalizedModelID,
+                previousInteractionID: request.previousInteractionID,
+                apiKey: apiKey,
+                streaming: false
+            )
+            let (data, response) = try await performDataRequest(urlRequest, apiKey: apiKey)
+            try validateHTTPResponse(response, bodyData: data, apiKey: apiKey)
+            return try decodeUnaryInteractionResponse(from: data, apiKey: apiKey)
+        } catch let error as GeminiClientError where request.previousInteractionID != nil && Self.isRecoverableInteractionAnchorError(error) {
+            // Stale/expired `previous_interaction_id`: retry once cleanly without the anchor so full messages are sent.
+            let urlRequest = try buildInteractionsURLRequest(
+                request,
+                normalizedModelID: normalizedModelID,
+                previousInteractionID: nil,
+                apiKey: apiKey,
+                streaming: false
+            )
+            let (data, response) = try await performDataRequest(urlRequest, apiKey: apiKey)
+            try validateHTTPResponse(response, bodyData: data, apiKey: apiKey)
+            return try decodeUnaryInteractionResponse(from: data, apiKey: apiKey)
+        }
     }
 
     // MARK: - Streaming Generate Content (SSE) with Pre-First-Output Failover
@@ -165,6 +207,24 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
                         let hasMoreFallbacks = attemptIndex + 1 < candidateModels.count
 
                         do {
+                            // Use Gemini 4 `/v1beta/interactions?alt=sse` on the primary attempt for true
+                            // server-side KV-cache prefix affinity; failover attempts always use stateless
+                            // `:streamGenerateContent?alt=sse` with full messages so anchors never cross models.
+                            if !isFallbackAttempt,
+                               Self.shouldUseInteractionsAPI(for: request, normalizedModelID: candidateModelID) {
+                                let handled = try await self.streamInteractionsPrimaryAttempt(
+                                    request: request,
+                                    normalizedModelID: candidateModelID,
+                                    apiKey: key,
+                                    hasEmittedAnyOutput: &hasEmittedAnyOutput,
+                                    continuation: continuation
+                                )
+                                if handled {
+                                    continuation.finish()
+                                    return
+                                }
+                            }
+
                             let urlRequest = try self.buildGenerateURLRequest(
                                 prepared: prepared,
                                 backend: request.backend,
@@ -174,56 +234,13 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
                                 apiKey: key,
                                 streaming: true
                             )
-                            let (bytes, response) = try await self.performBytesRequest(urlRequest, apiKey: key)
-                            guard let httpResponse = response as? HTTPURLResponse else {
-                                throw GeminiClientError.networkError("Non-HTTP response from Gemini endpoint.")
-                            }
-
-                            // CRITICAL: Validate HTTP status code BEFORE streaming SSE events.
-                            if !(200...299).contains(httpResponse.statusCode) {
-                                var errorBody = Data()
-                                for try await byte in bytes {
-                                    errorBody.append(byte)
-                                    if errorBody.count >= 65_536 {
-                                        break
-                                    }
-                                }
-                                throw self.decodeAPIError(
-                                    statusCode: httpResponse.statusCode,
-                                    bodyData: errorBody,
-                                    apiKey: key
-                                )
-                            }
-
-                            var parser = SSELineParser()
-                            for try await byte in bytes {
-                                if Task.isCancelled {
-                                    throw GeminiClientError.cancelled
-                                }
-                                if let payload = parser.append(byte: byte) {
-                                    let emittedOutput = try self.yieldSSEPayload(
-                                        payload,
-                                        fallbackModelID: isFallbackAttempt ? candidateModelID : nil,
-                                        apiKey: key,
-                                        to: continuation
-                                    )
-                                    if emittedOutput {
-                                        hasEmittedAnyOutput = true
-                                    }
-                                }
-                            }
-
-                            for payload in parser.finish() {
-                                let emittedOutput = try self.yieldSSEPayload(
-                                    payload,
-                                    fallbackModelID: isFallbackAttempt ? candidateModelID : nil,
-                                    apiKey: key,
-                                    to: continuation
-                                )
-                                if emittedOutput {
-                                    hasEmittedAnyOutput = true
-                                }
-                            }
+                            try await self.executeStandardSSEStream(
+                                urlRequest: urlRequest,
+                                fallbackModelID: isFallbackAttempt ? candidateModelID : nil,
+                                apiKey: key,
+                                hasEmittedAnyOutput: &hasEmittedAnyOutput,
+                                continuation: continuation
+                            )
 
                             continuation.finish()
                             return
@@ -259,6 +276,354 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
                 streamTask.cancel()
             }
         }
+    }
+
+    private func executeStandardSSEStream(
+        urlRequest: URLRequest,
+        fallbackModelID: String?,
+        apiKey: String,
+        hasEmittedAnyOutput: inout Bool,
+        continuation: AsyncThrowingStream<GeminiStreamChunk, Error>.Continuation
+    ) async throws {
+        let (bytes, response) = try await performBytesRequest(urlRequest, apiKey: apiKey)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw GeminiClientError.networkError("Non-HTTP response from Gemini endpoint.")
+        }
+
+        // CRITICAL: Validate HTTP status code BEFORE streaming SSE events.
+        if !(200...299).contains(httpResponse.statusCode) {
+            var errorBody = Data()
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count >= 65_536 {
+                    break
+                }
+            }
+            throw decodeAPIError(
+                statusCode: httpResponse.statusCode,
+                bodyData: errorBody,
+                apiKey: apiKey
+            )
+        }
+
+        var parser = SSELineParser()
+        for try await byte in bytes {
+            if Task.isCancelled {
+                throw GeminiClientError.cancelled
+            }
+            if let payload = parser.append(byte: byte) {
+                let emittedOutput = try yieldSSEPayload(
+                    payload,
+                    fallbackModelID: fallbackModelID,
+                    apiKey: apiKey,
+                    to: continuation
+                )
+                if emittedOutput {
+                    hasEmittedAnyOutput = true
+                }
+            }
+        }
+
+        for payload in parser.finish() {
+            let emittedOutput = try yieldSSEPayload(
+                payload,
+                fallbackModelID: fallbackModelID,
+                apiKey: apiKey,
+                to: continuation
+            )
+            if emittedOutput {
+                hasEmittedAnyOutput = true
+            }
+        }
+    }
+
+    /// Streams the primary attempt through `/v1beta/interactions?alt=sse`.
+    /// Returns `true` when completed, or `false` if Interactions is unsupported for this model
+    /// before any output was emitted (allowing transparent same-model fallback to `:streamGenerateContent`).
+    private func streamInteractionsPrimaryAttempt(
+        request: GeminiRequest,
+        normalizedModelID: String,
+        apiKey: String,
+        hasEmittedAnyOutput: inout Bool,
+        continuation: AsyncThrowingStream<GeminiStreamChunk, Error>.Continuation
+    ) async throws -> Bool {
+        let initialAnchor = request.previousInteractionID
+        do {
+            try await executeInteractionsSSEStream(
+                request: request,
+                normalizedModelID: normalizedModelID,
+                previousInteractionID: initialAnchor,
+                apiKey: apiKey,
+                hasEmittedAnyOutput: &hasEmittedAnyOutput,
+                continuation: continuation
+            )
+            return true
+        } catch {
+            let clientError = Self.normalizeStreamError(error, apiKey: apiKey)
+            guard !hasEmittedAnyOutput, !Task.isCancelled else {
+                throw clientError
+            }
+
+            // 1. Expired/stale `previous_interaction_id`: retry once on Interactions WITHOUT the anchor (full messages).
+            if initialAnchor != nil && Self.isRecoverableInteractionAnchorError(clientError) {
+                do {
+                    try await executeInteractionsSSEStream(
+                        request: request,
+                        normalizedModelID: normalizedModelID,
+                        previousInteractionID: nil,
+                        apiKey: apiKey,
+                        hasEmittedAnyOutput: &hasEmittedAnyOutput,
+                        continuation: continuation
+                    )
+                    return true
+                } catch {
+                    let retryError = Self.normalizeStreamError(error, apiKey: apiKey)
+                    if !hasEmittedAnyOutput, !Task.isCancelled, Self.isInteractionsEndpointFallbackError(retryError) {
+                        return false
+                    }
+                    throw retryError
+                }
+            }
+
+            // 2. Model or key rejects `/v1beta/interactions` (400/404/501): fall back transparently to `:streamGenerateContent`.
+            if Self.isInteractionsEndpointFallbackError(clientError) {
+                return false
+            }
+
+            throw clientError
+        }
+    }
+
+    private func executeInteractionsSSEStream(
+        request: GeminiRequest,
+        normalizedModelID: String,
+        previousInteractionID: String?,
+        apiKey: String,
+        hasEmittedAnyOutput: inout Bool,
+        continuation: AsyncThrowingStream<GeminiStreamChunk, Error>.Continuation
+    ) async throws {
+        let urlRequest = try buildInteractionsURLRequest(
+            request,
+            normalizedModelID: normalizedModelID,
+            previousInteractionID: previousInteractionID,
+            apiKey: apiKey,
+            streaming: true
+        )
+        let (bytes, response) = try await performBytesRequest(urlRequest, apiKey: apiKey)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw GeminiClientError.networkError("Non-HTTP response from Gemini Interactions endpoint.")
+        }
+
+        if !(200...299).contains(httpResponse.statusCode) {
+            var errorBody = Data()
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count >= 65_536 {
+                    break
+                }
+            }
+            throw decodeAPIError(
+                statusCode: httpResponse.statusCode,
+                bodyData: errorBody,
+                apiKey: apiKey
+            )
+        }
+
+        var parser = SSELineParser()
+        var streamState = InteractionsStreamState()
+
+        for try await byte in bytes {
+            if Task.isCancelled {
+                throw GeminiClientError.cancelled
+            }
+            if let payload = parser.append(byte: byte) {
+                let emitted = try yieldInteractionsSSEPayload(
+                    payload,
+                    state: &streamState,
+                    apiKey: apiKey,
+                    to: continuation
+                )
+                if emitted {
+                    hasEmittedAnyOutput = true
+                }
+            }
+        }
+
+        for payload in parser.finish() {
+            let emitted = try yieldInteractionsSSEPayload(
+                payload,
+                state: &streamState,
+                apiKey: apiKey,
+                to: continuation
+            )
+            if emitted {
+                hasEmittedAnyOutput = true
+            }
+        }
+    }
+
+    static func shouldUseInteractionsAPI(
+        for request: GeminiRequest,
+        normalizedModelID: String
+    ) -> Bool {
+        guard request.backend == .geminiDeveloper,
+              request.preferInteractionsAPI,
+              request.responseJsonSchema == nil,
+              request.responseMimeType == nil,
+              GeminiModel.isSupportedGemini4OrNewer(normalizedModelID) else {
+            return false
+        }
+        return true
+    }
+
+    private static func isRecoverableInteractionAnchorError(_ error: GeminiClientError) -> Bool {
+        switch error {
+        case .httpError(let statusCode, _, _):
+            return statusCode == 400 || statusCode == 404 || statusCode == 410
+        default:
+            return false
+        }
+    }
+
+    private static func isInteractionsEndpointFallbackError(_ error: GeminiClientError) -> Bool {
+        switch error {
+        case .httpError(let statusCode, _, _):
+            return statusCode == 400 || statusCode == 404 || statusCode == 501
+        default:
+            return false
+        }
+    }
+
+    func buildInteractionsURLRequest(
+        _ request: GeminiRequest,
+        normalizedModelID: String? = nil,
+        previousInteractionID: String? = nil,
+        apiKey: String,
+        streaming: Bool
+    ) throws -> URLRequest {
+        let modelID: String
+        if let normalizedModelID {
+            modelID = try Self.validateModelID(normalizedModelID)
+        } else {
+            modelID = try Self.validateModelID(request.modelID)
+        }
+
+        let baseURLString = "\(request.backend.restBaseURLString)/interactions"
+        guard var components = URLComponents(string: baseURLString) else {
+            throw GeminiClientError.invalidURL
+        }
+        if streaming {
+            components.queryItems = [URLQueryItem(name: "alt", value: "sse")]
+        }
+        guard let url = components.url else {
+            throw GeminiClientError.invalidURL
+        }
+
+        let trimmedAnchor = previousInteractionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAnchor = (trimmedAnchor?.isEmpty == false) ? trimmedAnchor : nil
+
+        let trimmedSystem = request.systemInstruction?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let systemInstruction = (trimmedSystem?.isEmpty == false) ? trimmedSystem : nil
+
+        let inputParts = Self.encodeInteractionsInputParts(
+            messages: request.messages,
+            hasServerAnchoredHistory: effectiveAnchor != nil && request.historyAnchoredByPreviousInteraction
+        )
+
+        let resolvedThinkingLevel = request.thinkingLevel.resolvedAPILevel(for: modelID)?.lowercased()
+        let thinkingSummaries: String? = (resolvedThinkingLevel != nil && request.includeThoughts) ? "auto" : nil
+        let safeTemperature: Double? = (request.temperature?.isFinite == true)
+            ? min(max(request.temperature!, 0.0), 2.0)
+            : nil
+
+        let generationConfig: InteractionsGenerationConfig?
+        if safeTemperature != nil
+            || request.maxOutputTokens != nil
+            || resolvedThinkingLevel != nil
+            || thinkingSummaries != nil {
+            generationConfig = InteractionsGenerationConfig(
+                temperature: safeTemperature,
+                maxOutputTokens: request.maxOutputTokens,
+                thinkingLevel: resolvedThinkingLevel,
+                thinkingSummaries: thinkingSummaries
+            )
+        } else {
+            generationConfig = nil
+        }
+
+        let payload = InteractionsAPIRequest(
+            model: modelID,
+            previousInteractionID: effectiveAnchor,
+            systemInstruction: systemInstruction,
+            input: inputParts,
+            generationConfig: generationConfig,
+            stream: streaming ? true : nil
+        )
+
+        let bodyData: Data
+        do {
+            bodyData = try Self.makeEncoder().encode(payload)
+        } catch {
+            throw GeminiClientError.decodingError(
+                SecretRedactor.redact("Failed to encode Gemini Interactions request: \(error.localizedDescription)", apiKey: apiKey)
+            )
+        }
+
+        var urlRequest = URLRequest(url: url)
+        urlRequest.httpMethod = "POST"
+        urlRequest.httpBody = bodyData
+        urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        urlRequest.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.setValue(
+            streaming ? "text/event-stream" : "application/json",
+            forHTTPHeaderField: "Accept"
+        )
+        return urlRequest
+    }
+
+    private static func encodeInteractionsInputParts(
+        messages: [GeminiMessage],
+        hasServerAnchoredHistory: Bool
+    ) -> [InteractionInputPart] {
+        let selectedMessages: [GeminiMessage]
+        if hasServerAnchoredHistory, messages.count > 1, let last = messages.last {
+            selectedMessages = [last]
+        } else {
+            selectedMessages = messages
+        }
+
+        var parts: [InteractionInputPart] = []
+        let includeRoleLabels = selectedMessages.count > 1
+
+        for message in selectedMessages {
+            if let text = message.text, !text.isEmpty {
+                let formatted: String
+                if includeRoleLabels {
+                    let roleHeader = (message.role == .model) ? "[Previous Assistant Answer]" : "[User]"
+                    formatted = "\(roleHeader)\n\(text)"
+                } else {
+                    formatted = text
+                }
+                parts.append(.text(formatted))
+            }
+            for attachment in message.attachments {
+                let lowerMime = attachment.mimeType.lowercased()
+                let encodedData = attachment.data.base64EncodedString()
+                if lowerMime.hasPrefix("image/") {
+                    parts.append(.image(data: encodedData, mimeType: attachment.mimeType))
+                } else if lowerMime.hasPrefix("audio/") {
+                    parts.append(.audio(data: encodedData, mimeType: attachment.mimeType))
+                } else {
+                    parts.append(.document(data: encodedData, mimeType: attachment.mimeType))
+                }
+            }
+        }
+
+        if parts.isEmpty {
+            parts.append(.text("Continue."))
+        }
+        return parts
     }
 
     // MARK: - Request Construction (Internal for Testing)
@@ -828,15 +1193,15 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
             return 401
         case "PERMISSION_DENIED":
             return 403
-        case "RESOURCE_EXHAUSTED":
+        case "RESOURCE_EXHAUSTED", "RATE_LIMIT", "RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS":
             return 429
         case "INVALID_ARGUMENT", "FAILED_PRECONDITION":
             return 400
         case "NOT_FOUND":
             return 404
-        case "UNAVAILABLE":
+        case "UNAVAILABLE", "OVERLOADED":
             return 503
-        case "DEADLINE_EXCEEDED":
+        case "DEADLINE_EXCEEDED", "TIMEOUT":
             return 504
         default:
             return 500
@@ -952,7 +1317,8 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
                 promptTokenCount: $0.promptTokenCount,
                 candidatesTokenCount: $0.candidatesTokenCount,
                 thoughtsTokenCount: $0.thoughtsTokenCount,
-                totalTokenCount: $0.totalTokenCount
+                totalTokenCount: $0.totalTokenCount,
+                cachedContentTokenCount: $0.cachedContentTokenCount
             )
         }
 
@@ -964,6 +1330,201 @@ public final class GeminiAPIClient: GeminiClientProtocol, Sendable {
             modelVersion: apiResponse.modelVersion
         )
     }
+
+    // MARK: - Interactions API Decoding (SSE & Unary)
+
+    @discardableResult
+    private func yieldInteractionsSSEPayload(
+        _ payload: String,
+        state: inout InteractionsStreamState,
+        apiKey: String,
+        to continuation: AsyncThrowingStream<GeminiStreamChunk, Error>.Continuation
+    ) throws -> Bool {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "[DONE]" else {
+            return false
+        }
+
+        let event: InteractionsSSEEvent
+        do {
+            event = try Self.makeDecoder().decode(InteractionsSSEEvent.self, from: Data(trimmed.utf8))
+        } catch {
+            throw GeminiClientError.decodingError(
+                SecretRedactor.redact("Invalid Interactions SSE JSON: \(error.localizedDescription)", apiKey: apiKey)
+            )
+        }
+
+        if let id = event.interaction?.id ?? event.interactionID, !id.isEmpty {
+            state.interactionID = id
+        }
+        if let model = event.interaction?.model, !model.isEmpty {
+            state.modelVersion = model
+        }
+
+        if let apiError = event.error ?? event.interaction?.error {
+            let resolvedCode = apiError.intCode ?? Self.statusCode(forAPIStatus: apiError.status ?? apiError.stringCode)
+            throw Self.makeAPIError(
+                statusCode: resolvedCode,
+                apiStatus: apiError.status ?? apiError.stringCode,
+                rawMessage: apiError.message,
+                fallbackBody: nil,
+                apiKey: apiKey
+            )
+        }
+
+        let eventType = event.eventType?.lowercased() ?? ""
+        let interactionStatus = event.interaction?.status?.lowercased() ?? ""
+        if eventType == "error"
+            || eventType == "interaction.failed"
+            || eventType == "interaction.cancelled"
+            || interactionStatus == "failed"
+            || interactionStatus == "cancelled" {
+            throw GeminiClientError.httpError(
+                statusCode: 500,
+                status: "INTERACTION_FAILED",
+                message: "Gemini Interactions stream terminated with \(interactionStatus.isEmpty ? eventType : interactionStatus) status."
+            )
+        }
+
+        var textDelta = ""
+        var thoughtDelta = ""
+
+        if let delta = event.delta {
+            let deltaType = delta.type?.lowercased() ?? ""
+            let contentText = delta.content?.extractedText
+            if deltaType == "text" {
+                textDelta = delta.text ?? contentText ?? ""
+            } else if deltaType == "thought_summary" || deltaType == "thought" {
+                thoughtDelta = contentText ?? delta.text ?? ""
+            }
+        }
+
+        var finishReason: String?
+        var usage: GeminiUsage?
+
+        if eventType == "interaction.completed" || eventType == "interaction.complete" {
+            finishReason = Self.mapInteractionStatusToFinishReason(event.interaction?.status)
+            usage = (event.interaction?.usage ?? event.usage).map(Self.mapInteractionUsage)
+        }
+
+        let hasContent = !textDelta.isEmpty
+            || !thoughtDelta.isEmpty
+            || finishReason != nil
+            || usage != nil
+        guard hasContent else {
+            return false
+        }
+
+        // Only emit `interactionID` on the terminal completed chunk so cancelled or
+        // mid-stream failed interactions are never chained by subsequent turns.
+        let completedInteractionID = finishReason != nil ? state.interactionID : nil
+
+        let chunk = GeminiStreamChunk(
+            textDelta: textDelta,
+            thoughtDelta: thoughtDelta,
+            finishReason: finishReason,
+            usage: usage,
+            modelVersion: state.modelVersion,
+            interactionID: completedInteractionID
+        )
+        continuation.yield(chunk)
+        return !chunk.textDelta.isEmpty || !chunk.thoughtDelta.isEmpty
+    }
+
+    private func decodeUnaryInteractionResponse(from data: Data, apiKey: String) throws -> GeminiResponse {
+        let payload: InteractionPayload
+        do {
+            payload = try Self.makeDecoder().decode(InteractionPayload.self, from: data)
+        } catch {
+            throw GeminiClientError.decodingError(
+                SecretRedactor.redact("Invalid Interactions JSON: \(error.localizedDescription)", apiKey: apiKey)
+            )
+        }
+
+        if let apiError = payload.error {
+            let resolvedCode = apiError.intCode ?? Self.statusCode(forAPIStatus: apiError.status ?? apiError.stringCode)
+            throw Self.makeAPIError(
+                statusCode: resolvedCode,
+                apiStatus: apiError.status ?? apiError.stringCode,
+                rawMessage: apiError.message,
+                fallbackBody: nil,
+                apiKey: apiKey
+            )
+        }
+
+        if let status = payload.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           status == "failed" || status == "cancelled" {
+            throw GeminiClientError.httpError(
+                statusCode: 500,
+                status: "INTERACTION_FAILED",
+                message: "Gemini Interactions request terminated with status '\(status)'."
+            )
+        }
+
+        var text = ""
+        var thoughts = ""
+
+        if let steps = payload.steps {
+            for step in steps {
+                let kind = step.type?.lowercased() ?? ""
+                if kind == "thought" || kind == "thought_summary" {
+                    thoughts += step.extractedText
+                } else if kind == "model_output" || kind == "text" || kind == "output" {
+                    text += step.extractedText
+                }
+            }
+        }
+        if let outputs = payload.outputs {
+            let populateText = text.isEmpty
+            let populateThoughts = thoughts.isEmpty
+            for output in outputs {
+                let kind = output.type?.lowercased() ?? ""
+                if (kind == "thought" || kind == "thought_summary") && populateThoughts {
+                    thoughts += output.extractedText
+                } else if (kind == "text" || kind == "model_output") && populateText {
+                    text += output.extractedText
+                }
+            }
+        }
+
+        return GeminiResponse(
+            text: text,
+            thoughts: thoughts,
+            finishReason: Self.mapInteractionStatusToFinishReason(payload.status),
+            usage: payload.usage.map(Self.mapInteractionUsage),
+            modelVersion: payload.model,
+            interactionID: payload.id
+        )
+    }
+
+    private static func mapInteractionStatusToFinishReason(_ status: String?) -> String? {
+        guard let raw = status?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "STOP"
+        }
+        switch raw.lowercased() {
+        case "completed":
+            return "STOP"
+        case "incomplete":
+            return "MAX_TOKENS"
+        default:
+            return raw.uppercased()
+        }
+    }
+
+    private static func mapInteractionUsage(_ usage: InteractionUsage) -> GeminiUsage {
+        GeminiUsage(
+            promptTokenCount: usage.totalInputTokens,
+            candidatesTokenCount: usage.totalOutputTokens,
+            thoughtsTokenCount: usage.totalThoughtTokens,
+            totalTokenCount: usage.totalTokens,
+            cachedContentTokenCount: usage.totalCachedTokens
+        )
+    }
+}
+
+private struct InteractionsStreamState: Sendable {
+    var interactionID: String?
+    var modelVersion: String?
 }
 
 // MARK: - Wire DTOs
@@ -1125,6 +1686,251 @@ private struct ResponseUsageMetadata: Decodable {
     let candidatesTokenCount: Int?
     let thoughtsTokenCount: Int?
     let totalTokenCount: Int?
+    let cachedContentTokenCount: Int?
+}
+
+// MARK: - Interactions API Wire DTOs
+
+private struct InteractionsAPIRequest: Encodable, Sendable {
+    let model: String
+    let previousInteractionID: String?
+    let systemInstruction: String?
+    let input: [InteractionInputPart]
+    let generationConfig: InteractionsGenerationConfig?
+    let stream: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case previousInteractionID = "previous_interaction_id"
+        case systemInstruction = "system_instruction"
+        case input
+        case generationConfig = "generation_config"
+        case stream
+    }
+}
+
+private struct InteractionsGenerationConfig: Encodable, Sendable {
+    let temperature: Double?
+    let maxOutputTokens: Int?
+    let thinkingLevel: String?
+    let thinkingSummaries: String?
+
+    enum CodingKeys: String, CodingKey {
+        case temperature
+        case maxOutputTokens = "max_output_tokens"
+        case thinkingLevel = "thinking_level"
+        case thinkingSummaries = "thinking_summaries"
+    }
+}
+
+private struct InteractionInputPart: Encodable, Sendable {
+    let type: String
+    let text: String?
+    let data: String?
+    let mimeType: String?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case text
+        case data
+        case mimeType = "mime_type"
+    }
+
+    static func text(_ value: String) -> InteractionInputPart {
+        InteractionInputPart(type: "text", text: value, data: nil, mimeType: nil)
+    }
+
+    static func image(data: String, mimeType: String) -> InteractionInputPart {
+        InteractionInputPart(type: "image", text: nil, data: data, mimeType: mimeType)
+    }
+
+    static func audio(data: String, mimeType: String) -> InteractionInputPart {
+        InteractionInputPart(type: "audio", text: nil, data: data, mimeType: mimeType)
+    }
+
+    static func document(data: String, mimeType: String) -> InteractionInputPart {
+        InteractionInputPart(type: "document", text: nil, data: data, mimeType: mimeType)
+    }
+}
+
+private struct InteractionsSSEEvent: Decodable {
+    let eventType: String?
+    let interactionID: String?
+    let interaction: InteractionPayload?
+    let delta: InteractionDelta?
+    let usage: InteractionUsage?
+    let error: InteractionErrorBody?
+
+    enum CodingKeys: String, CodingKey {
+        case eventType = "event_type"
+        case interactionID = "interaction_id"
+        case interaction
+        case delta
+        case usage
+        case error
+    }
+}
+
+private struct InteractionErrorBody: Decodable {
+    let intCode: Int?
+    let stringCode: String?
+    let message: String?
+    let status: String?
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case message
+        case status
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let intVal = try? container.decode(Int.self, forKey: .code) {
+            self.intCode = intVal
+            self.stringCode = nil
+        } else if let strVal = try? container.decode(String.self, forKey: .code) {
+            self.intCode = Int(strVal)
+            self.stringCode = strVal
+        } else {
+            self.intCode = nil
+            self.stringCode = nil
+        }
+        self.message = try? container.decode(String.self, forKey: .message)
+        self.status = try? container.decode(String.self, forKey: .status)
+    }
+}
+
+private struct InteractionDelta: Decodable {
+    let type: String?
+    let text: String?
+    let content: InteractionFlexibleContent?
+}
+
+private struct InteractionDeltaContent: Decodable {
+    let text: String?
+}
+
+private enum InteractionPieceContent: Decodable {
+    case string(String)
+    case object(InteractionDeltaContent)
+
+    init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let str = try? single.decode(String.self) {
+            self = .string(str)
+        } else if let obj = try? single.decode(InteractionDeltaContent.self) {
+            self = .object(obj)
+        } else {
+            self = .string("")
+        }
+    }
+
+    var extractedText: String {
+        switch self {
+        case .string(let str):
+            return str
+        case .object(let obj):
+            return obj.text ?? ""
+        }
+    }
+}
+
+private struct InteractionPayload: Decodable {
+    let id: String?
+    let model: String?
+    let status: String?
+    let usage: InteractionUsage?
+    let steps: [InteractionStepOrOutput]?
+    let outputs: [InteractionStepOrOutput]?
+    let error: InteractionErrorBody?
+}
+
+private struct InteractionStepOrOutput: Decodable {
+    let type: String?
+    let text: String?
+    let content: InteractionFlexibleContent?
+    let summary: [InteractionTextPiece]?
+    let parts: [InteractionTextPiece]?
+
+    var extractedText: String {
+        var out = ""
+        if let text, !text.isEmpty {
+            out += text
+        }
+        if let content {
+            out += content.extractedText
+        }
+        if let summary {
+            for item in summary {
+                out += item.extractedText
+            }
+        }
+        if let parts {
+            for item in parts {
+                out += item.extractedText
+            }
+        }
+        return out
+    }
+}
+
+private struct InteractionTextPiece: Decodable {
+    let type: String?
+    let text: String?
+    let content: InteractionPieceContent?
+
+    var extractedText: String {
+        if let text, !text.isEmpty {
+            return text
+        }
+        return content?.extractedText ?? ""
+    }
+}
+
+private enum InteractionFlexibleContent: Decodable {
+    case string(String)
+    case object(InteractionDeltaContent)
+    case array([InteractionTextPiece])
+
+    init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let str = try? single.decode(String.self) {
+            self = .string(str)
+        } else if let obj = try? single.decode(InteractionDeltaContent.self) {
+            self = .object(obj)
+        } else if let arr = try? single.decode([InteractionTextPiece].self) {
+            self = .array(arr)
+        } else {
+            self = .string("")
+        }
+    }
+
+    var extractedText: String {
+        switch self {
+        case .string(let s):
+            return s
+        case .object(let o):
+            return o.text ?? ""
+        case .array(let arr):
+            return arr.map(\.extractedText).joined()
+        }
+    }
+}
+
+private struct InteractionUsage: Decodable {
+    let totalInputTokens: Int?
+    let totalOutputTokens: Int?
+    let totalThoughtTokens: Int?
+    let totalTokens: Int?
+    let totalCachedTokens: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case totalInputTokens = "total_input_tokens"
+        case totalOutputTokens = "total_output_tokens"
+        case totalThoughtTokens = "total_thought_tokens"
+        case totalTokens = "total_tokens"
+        case totalCachedTokens = "total_cached_tokens"
+    }
 }
 
 struct APIModelListResponse: Decodable {

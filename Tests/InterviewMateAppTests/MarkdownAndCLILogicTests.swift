@@ -255,4 +255,27 @@ final class MarkdownAndCLILogicTests: XCTestCase {
             .renderPreview(outputPath: "/tmp/out.png", preset: .none)
         )
     }
+
+    @MainActor
+    func testAnswerStreamViewExtractsNumberedStageLandmarksForJumpBar() {
+        let md = """
+        **Lead:** First clarify bounds, then use a prefix-sum map.
+
+        ### 1. Clarify First (Ask Out Loud)
+        - **Negatives?** Allowed?
+
+        ### 2. High-Level Idea (15s Pitch)
+        - **Optimal:** Hash map for O(n).
+
+        ### 3. Clean Idiomatic Code
+        ```python
+        pass
+        ```
+        """
+        let blocks = MarkdownBlockParser.parse(md)
+        let landmarks = AnswerStreamView.extractStageLandmarks(from: blocks)
+        XCTAssertEqual(landmarks.count, 3)
+        XCTAssertEqual(landmarks.map(\.step), ["1", "2", "3"])
+        XCTAssertEqual(landmarks.map(\.label), ["Clarify First", "High-Level Idea", "Clean Idiomatic Code"])
+    }
 }

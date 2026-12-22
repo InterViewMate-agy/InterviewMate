@@ -48,7 +48,7 @@ struct MarkdownBlockView: View {
                 Group {
                     switch block {
                     case .heading(let level, let text):
-                        headingView(level: level, text: text)
+                        headingView(level: level, text: text, isFirstBlock: index == 0)
                     case .bullet(let text):
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Circle()
@@ -101,11 +101,25 @@ struct MarkdownBlockView: View {
                             .frame(height: 0.75)
                             .padding(.vertical, 4)
                     case .paragraph(let text):
-                        inlineRichText(text)
-                            .font(.system(size: 13.5, weight: .regular))
-                            .foregroundStyle(HUDTheme.textPrimary)
-                            .lineSpacing(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if index == 0, isLeadOpeningParagraph(text) {
+                            HStack(alignment: .top, spacing: 9) {
+                                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                    .fill(HUDTheme.accent.opacity(0.75))
+                                    .frame(width: 2.5)
+                                inlineRichText(text)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(HUDTheme.textPrimary)
+                                    .lineSpacing(4.5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.vertical, 3)
+                        } else {
+                            inlineRichText(text)
+                                .font(.system(size: 13.5, weight: .regular))
+                                .foregroundStyle(HUDTheme.textPrimary)
+                                .lineSpacing(4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
                 .id("md-block-\(index)")
@@ -127,12 +141,44 @@ struct MarkdownBlockView: View {
     }
 
     @ViewBuilder
-    private func headingView(level: Int, text: String) -> some View {
-        let size: CGFloat = level <= 1 ? 15 : (level == 2 ? 14 : 13)
-        inlineRichText(text)
-            .font(.system(size: size, weight: .semibold))
-            .foregroundStyle(level <= 2 ? HUDTheme.textPrimary : Color.white.opacity(0.78))
-            .padding(.top, 4)
+    private func headingView(level: Int, text: String, isFirstBlock: Bool) -> some View {
+        if let stage = HumanReadingPacer.parseStageHeading(text) {
+            VStack(alignment: .leading, spacing: 6) {
+                if !isFirstBlock {
+                    Rectangle()
+                        .fill(HUDTheme.hairline)
+                        .frame(height: 0.75)
+                        .padding(.top, 4)
+                }
+                HStack(spacing: 7) {
+                    Text(stage.step)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(HUDTheme.accent)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(HUDTheme.accentSoft)
+                        )
+                    inlineRichText(stage.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(HUDTheme.textPrimary)
+                }
+            }
+            .padding(.top, isFirstBlock ? 2 : 6)
+        } else {
+            let size: CGFloat = level <= 1 ? 15 : (level == 2 ? 14 : 13)
+            inlineRichText(text)
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(level <= 2 ? HUDTheme.textPrimary : Color.white.opacity(0.82))
+                .padding(.top, isFirstBlock ? 2 : 6)
+        }
+    }
+
+    private func isLeadOpeningParagraph(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("**Lead:**")
+            || trimmed.hasPrefix("Lead:")
+            || trimmed.hasPrefix("__Lead:__")
     }
 
     private func inlineRichText(_ raw: String) -> Text {

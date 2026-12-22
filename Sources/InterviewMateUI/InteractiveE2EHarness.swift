@@ -1312,12 +1312,13 @@ private final class E2EGeminiClient: GeminiClientProtocol, @unchecked Sendable {
         var nextResponse: String = "**Lead:** Deterministic E2E answer."
         var chunkDelayMs: Int = 12
         var recordedRequests: [GeminiRequest] = []
+        var recordedStreamRequests: [GeminiRequest] = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     var lastRecordedRequest: GeminiRequest? {
-        state.withLock { $0.recordedRequests.last }
+        state.withLock { $0.recordedStreamRequests.last ?? $0.recordedRequests.last }
     }
 
     func setNextResponse(_ text: String, chunkDelayMs: Int = 12) {
@@ -1336,12 +1337,17 @@ private final class E2EGeminiClient: GeminiClientProtocol, @unchecked Sendable {
             s.recordedRequests.append(request)
             return s.nextResponse
         }
-        return GeminiResponse(text: reply, modelVersion: request.modelID)
+        return GeminiResponse(
+            text: reply,
+            modelVersion: request.modelID,
+            interactionID: request.preferInteractionsAPI ? "v1_e2e_anchor_\(request.modelID)" : nil
+        )
     }
 
     func streamGenerateContent(_ request: GeminiRequest, apiKey: String) -> AsyncThrowingStream<GeminiStreamChunk, Error> {
         let (reply, delayMs) = state.withLock { s -> (String, Int) in
             s.recordedRequests.append(request)
+            s.recordedStreamRequests.append(request)
             return (s.nextResponse, s.chunkDelayMs)
         }
         return AsyncThrowingStream { cont in
@@ -1359,8 +1365,16 @@ private final class E2EGeminiClient: GeminiClientProtocol, @unchecked Sendable {
                             textDelta: part,
                             thoughtDelta: index == 0 ? "Analyzing prompt…" : "",
                             finishReason: isLast ? "STOP" : nil,
-                            usage: isLast ? GeminiUsage(promptTokenCount: 320, candidatesTokenCount: 96, totalTokenCount: 416) : nil,
-                            modelVersion: request.modelID
+                            usage: isLast
+                                ? GeminiUsage(
+                                    promptTokenCount: 320,
+                                    candidatesTokenCount: 96,
+                                    totalTokenCount: 416,
+                                    cachedContentTokenCount: request.previousInteractionID != nil ? 192 : 0
+                                )
+                                : nil,
+                            modelVersion: request.modelID,
+                            interactionID: request.preferInteractionsAPI ? "v1_e2e_turn_\(request.modelID)" : nil
                         )
                     )
                 }

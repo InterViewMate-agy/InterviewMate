@@ -344,6 +344,9 @@ public final class InterviewSessionViewModel {
     public var selectedAnswerID: UUID?
     public var isGeneratingAnswer: Bool = false
     public var generationError: String?
+    public private(set) var lastCachedTokenCount: Int? = nil
+    public private(set) var lastPromptTokenCount: Int? = nil
+    public private(set) var isPrefixCacheWarmed: Bool = false
 
     // MARK: - Stealth Audit, Multi-Display & Permissions
 
@@ -376,6 +379,11 @@ public final class InterviewSessionViewModel {
     @ObservationIgnored private var activeWhisperTotalTTLSeconds: Double = 10
     /// Scaling factor for ambient timers (`1.0` in production; reduced in unit tests / `--e2e-interactive-check`).
     @ObservationIgnored public var ambientTimingScale: Double = 1.0
+    /// Enables silent background KV-cache prefix warm-up upon entering Interview Mode.
+    @ObservationIgnored public var enableAutomaticPrefixWarmUp: Bool = true
+    @ObservationIgnored private var prefillAnchor: (modelID: String, systemInstruction: String, interactionID: String)? = nil
+    @ObservationIgnored private var prefillWarmUpTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var prefillWarmUpEpoch: UInt64 = 0
 
     @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
     @ObservationIgnored private var sessionSaveTask: Task<Void, Never>?
@@ -782,6 +790,9 @@ public final class InterviewSessionViewModel {
 
         // Lock configuration and clear any Maintenance-only transient state (including stale Maintenance audit)
         cancelAmbientTimers()
+        invalidatePrefixCacheAnchor()
+        lastCachedTokenCount = nil
+        lastPromptTokenCount = nil
         activeDrawer = .none
         isShowingExitGuard = false
         isQuickAskFocused = false
@@ -844,6 +855,10 @@ public final class InterviewSessionViewModel {
             guard let self, self.operatingMode == .interview else { return }
             await self.runStealthAudit(includeVisualCaptureTest: false, force: true)
         }
+
+        // Silently prefill the locked static system preamble into Gemini 4 KV cache in the background
+        // so the very first live interview question hits warm prefix cache.
+        scheduleReasonerPrefixWarmUp()
     }
 
     /// Opens the inline accident-proof Hold-to-Exit Guard without leaving Interview Mode.
@@ -871,6 +886,9 @@ public final class InterviewSessionViewModel {
         onUnregisterInterviewHotKeys?()
 
         cancelAmbientTimers()
+        invalidatePrefixCacheAnchor()
+        lastCachedTokenCount = nil
+        lastPromptTokenCount = nil
         platform.windowController.onHoverChanged = nil
         isShowingExitGuard = false
         cancelActiveGeneration()
@@ -954,6 +972,7 @@ public final class InterviewSessionViewModel {
         isRunningStealthAudit = false
         activeGenerationID = nil
         cancelAmbientTimers()
+        invalidatePrefixCacheAnchor()
         platform.windowController.onHoverChanged = nil
         selectSessionTask?.cancel()
         selectSessionTask = nil
@@ -2524,7 +2543,12 @@ public final class InterviewSessionViewModel {
               !isGhostDimmed else {
             return
         }
-        let delaySeconds = max(0.02, settings.ambient.ghostDimDelaySeconds * ambientTimingScale)
+        let effectiveGhostSeconds = HumanReadingPacer.recommendedGhostDimSeconds(
+            baseGhostDimSeconds: settings.ambient.ghostDimDelaySeconds,
+            answerText: currentAnswer?.answerText,
+            isExpanded: ambientStage == .expanded
+        )
+        let delaySeconds = max(0.02, effectiveGhostSeconds * ambientTimingScale)
         ghostDimTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delaySeconds))
             guard let self,
@@ -2552,7 +2576,11 @@ public final class InterviewSessionViewModel {
               !isCompactPillMode else {
             return
         }
-        let delaySeconds = max(0.03, settings.ambient.autoRecedeDelaySeconds * ambientTimingScale)
+        let effectiveRecedeSeconds = HumanReadingPacer.recommendedExpandedDwellSeconds(
+            baseAutoRecedeSeconds: settings.ambient.autoRecedeDelaySeconds,
+            answerText: currentAnswer?.answerText
+        )
+        let delaySeconds = max(0.03, effectiveRecedeSeconds * ambientTimingScale)
         autoRecedeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delaySeconds))
             guard let self,
@@ -3229,6 +3257,16 @@ public final class InterviewSessionViewModel {
         guard operatingMode == .maintenance else { return }
         guard settings.includeThoughts != enabled else { return }
         settings.includeThoughts = enabled
+        persistSettings(debounced: false)
+    }
+
+    public func setEnablePrefixCachePrefill(_ enabled: Bool) {
+        guard operatingMode == .maintenance else { return }
+        guard settings.enablePrefixCachePrefill != enabled else { return }
+        settings.enablePrefixCachePrefill = enabled
+        if !enabled {
+            invalidatePrefixCacheAnchor()
+        }
         persistSettings(debounced: false)
     }
 
@@ -3909,8 +3947,8 @@ public final class InterviewSessionViewModel {
             let pair = try await platform.screenCapture.captureDualResolutionJPEG(
                 observerMaxWidth: 1024,
                 observerQuality: 0.60,
-                reasonerMaxWidth: 1600,
-                reasonerQuality: 0.75
+                reasonerMaxWidth: 2048,
+                reasonerQuality: 0.84
             )
             guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
             latestSingleShotReasonerJPEG = (pair.reasonerJPEG, Date())
@@ -4052,8 +4090,9 @@ public final class InterviewSessionViewModel {
             guard epoch == requestEpoch else { return }
         }
 
+        let activeWindow = await resolveFreshActiveWindow()
+        guard epoch == requestEpoch else { return }
         let clipboard = resolveClipboardForPrompt()
-        let activeWindow = settings.includeActiveWindowContext ? latestActiveWindow : nil
         let model = resolveReasonerModel(
             for: delegated.interviewMode,
             hasScreenAttachment: screenJPEG != nil,
@@ -4106,9 +4145,16 @@ public final class InterviewSessionViewModel {
         }
 
         requestEpoch &+= 1
+        let epoch = requestEpoch
         let detected = core.promptBuilder.detectLatestQuestion(from: transcriptSegments)
+        let activeWindow: ActiveWindowContext?
+        if !stagedScreenshots.isEmpty {
+            activeWindow = await resolveFreshActiveWindow()
+            guard epoch == requestEpoch else { return }
+        } else {
+            activeWindow = settings.includeActiveWindowContext ? latestActiveWindow : nil
+        }
         let clipboard = resolveClipboardForPrompt()
-        let activeWindow = settings.includeActiveWindowContext ? latestActiveWindow : nil
         let stagedSnapshot = stagedScreenshots
         let consumedIDs = Set(stagedSnapshot.map(\.id))
         let stagedJPEGs = stagedSnapshot.map(\.jpegData)
@@ -4185,8 +4231,8 @@ public final class InterviewSessionViewModel {
         if shouldCaptureFresh {
             do {
                 let fresh = try await platform.screenCapture.captureActiveDisplayJPEG(
-                    maxWidth: 1600,
-                    quality: 0.78
+                    maxWidth: 2048,
+                    quality: 0.84
                 )
                 guard epoch == requestEpoch else { return }
                 latestSingleShotReasonerJPEG = (fresh, Date())
@@ -4200,13 +4246,13 @@ public final class InterviewSessionViewModel {
             }
         }
 
+        let activeWindow = await resolveFreshActiveWindow()
         guard epoch == requestEpoch else { return }
         // Remove ONLY the staged screenshots snapshotted before capture — never drop newly staged frames!
         stagedScreenshots.removeAll { consumedIDs.contains($0.id) }
 
         let detected = core.promptBuilder.detectLatestQuestion(from: transcriptSegments)
         let clipboard = resolveClipboardForPrompt()
-        let activeWindow = settings.includeActiveWindowContext ? latestActiveWindow : nil
         var screenContext = effectivePromptContext(base: settings.context)
         if screenContext.interviewMode == .general {
             screenContext.interviewMode = .screenAnalysis
@@ -4285,8 +4331,8 @@ public final class InterviewSessionViewModel {
         if shouldCaptureFresh {
             do {
                 let fresh = try await platform.screenCapture.captureActiveDisplayJPEG(
-                    maxWidth: 1600,
-                    quality: 0.78
+                    maxWidth: 2048,
+                    quality: 0.84
                 )
                 guard epoch == requestEpoch else { return }
                 latestSingleShotReasonerJPEG = (fresh, Date())
@@ -4300,11 +4346,11 @@ public final class InterviewSessionViewModel {
             }
         }
 
+        let activeWindow = await resolveFreshActiveWindow()
         guard epoch == requestEpoch else { return }
         stagedScreenshots.removeAll { consumedIDs.contains($0.id) }
 
         let clipboard = resolveClipboardForPrompt()
-        let activeWindow = settings.includeActiveWindowContext ? latestActiveWindow : nil
         let model = resolveReasonerModel(
             for: previousAnswer.mode,
             hasScreenAttachment: true,
@@ -4422,11 +4468,19 @@ public final class InterviewSessionViewModel {
         }
 
         requestEpoch &+= 1
+        let epoch = requestEpoch
+        let activeWindow: ActiveWindowContext?
+        if !stagedScreenshots.isEmpty {
+            activeWindow = await resolveFreshActiveWindow()
+            guard epoch == requestEpoch else { return }
+        } else {
+            activeWindow = settings.includeActiveWindowContext ? latestActiveWindow : nil
+        }
+
         quickQuestionInput = ""
         isQuickAskFocused = false
 
         let clipboard = resolveClipboardForPrompt()
-        let activeWindow = settings.includeActiveWindowContext ? latestActiveWindow : nil
         let stagedSnapshot = stagedScreenshots
         let consumedIDs = Set(stagedSnapshot.map(\.id))
         let stagedJPEGs = stagedSnapshot.map(\.jpegData)
@@ -4602,14 +4656,25 @@ public final class InterviewSessionViewModel {
         return latestClipboard
     }
 
+    /// Refreshes the active external window/browser tab title right before prompt construction
+    /// so same-app tab switches (e.g. Chrome Meet -> Colab / Google Docs / CoderPad) are never stale.
+    private func resolveFreshActiveWindow() async -> ActiveWindowContext? {
+        guard settings.includeActiveWindowContext else { return nil }
+        if !isPreviewMode, let fresh = await platform.contextMonitor.currentActiveWindow() {
+            latestActiveWindow = fresh
+            return fresh
+        }
+        return latestActiveWindow
+    }
+
     private func resolveFreshHighResScreenJPEG() async -> Data? {
         if let cached = latestSingleShotReasonerJPEG,
            Date().timeIntervalSince(cached.capturedAt) < 8.0 {
             return cached.data
         }
         if let fresh = try? await platform.screenCapture.captureActiveDisplayJPEG(
-            maxWidth: 1600,
-            quality: 0.75
+            maxWidth: 2048,
+            quality: 0.84
         ) {
             latestSingleShotReasonerJPEG = (fresh, Date())
             return fresh
@@ -4717,7 +4782,8 @@ public final class InterviewSessionViewModel {
             fallbackNotice: nil,
             attachedScreenCount: attachedScreenCount,
             isDebugRefinement: isDebugRefinement,
-            codeDiffLines: []
+            codeDiffLines: [],
+            interactionID: nil
         )
         let answerID = answer.id
         activeGenerationID = answerID
@@ -4733,6 +4799,11 @@ public final class InterviewSessionViewModel {
         let priorCodeForDiff = previousAnswerForDiff.flatMap {
             core.promptBuilder.extractPrimaryCodeBlock(from: $0.answerText)
         }
+        let resolvedRequest = resolveInteractionsCacheRequest(
+            request,
+            previousAnswerForDiff: previousAnswerForDiff
+        )
+        let resolvedContextHash = Self.systemContextHash(for: resolvedRequest.systemInstruction)
 
         generationTask = Task { [weak self] in
             guard let self else { return }
@@ -4745,6 +4816,7 @@ public final class InterviewSessionViewModel {
             var pendingUsage: GeminiUsage?
             var pendingFallbackNotice: String?
             var pendingLatencyMs: Int?
+            var pendingInteractionID: String?
 
             @MainActor
             func flushBufferedUpdates(markCompleted: Bool) {
@@ -4764,6 +4836,8 @@ public final class InterviewSessionViewModel {
                 }
                 if let usage = pendingUsage {
                     updated.usage = usage
+                    self.lastPromptTokenCount = usage.promptTokenCount
+                    self.lastCachedTokenCount = usage.cachedContentTokenCount
                     pendingUsage = nil
                     mutated = true
                 }
@@ -4779,6 +4853,13 @@ public final class InterviewSessionViewModel {
                 }
                 if markCompleted {
                     updated.isStreaming = false
+                    // Only commit `interactionID` upon clean stream completion so cancelled
+                    // or mid-stream failed responses are never chained by follow-ups.
+                    if let interactionID = pendingInteractionID, !interactionID.isEmpty {
+                        updated.interactionID = interactionID
+                        updated.interactionContextHash = resolvedContextHash
+                        pendingInteractionID = nil
+                    }
                     if updated.latencyMs == nil {
                         updated.latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
                     }
@@ -4827,13 +4908,17 @@ public final class InterviewSessionViewModel {
             }
 
             do {
-                let stream = self.core.geminiClient.streamGenerateContent(request, apiKey: apiKey)
+                let stream = self.core.geminiClient.streamGenerateContent(resolvedRequest, apiKey: apiKey)
                 for try await chunk in stream {
                     if Task.isCancelled {
                         if let idx = self.answers.firstIndex(where: { $0.id == answerID }) {
                             self.answers[idx].isStreaming = false
                         }
                         return
+                    }
+
+                    if let interactionID = chunk.interactionID, !interactionID.isEmpty {
+                        pendingInteractionID = interactionID
                     }
 
                     if let servedVersion = chunk.modelVersion,
@@ -4919,10 +5004,217 @@ public final class InterviewSessionViewModel {
         }
     }
 
+    // MARK: - Gemini 4 KV-Cache Prefix Warm-Up & Interaction Chaining
+
+    /// Gemini 4 `/v1beta/interactions` begins returning KV-cache hits once the shared prefix
+    /// crosses ~2,560 tokens (`2048 + 512`). Skip background warm-up when the locked static
+    /// system preamble is shorter (e.g. `.leetcode` with Global Memory disabled) to avoid an
+    /// unproductive warm-up call, while still routing live turns through `/v1beta/interactions`
+    /// so multi-turn follow-ups and screenshot-heavy turns hit KV cache once above threshold.
+    public static let minimumPrefixWarmUpEstimatedTokens = 2_400
+
+    /// Silently prefills the locked static system preamble (rubric + custom instructions +
+    /// Global Memory + Active Prep Brief) via `/v1beta/interactions` upon entering Interview Mode
+    /// so the very first live interview question hits warm TPU KV-cache prefix affinity.
+    public func scheduleReasonerPrefixWarmUp() {
+        guard settings.enablePrefixCachePrefill,
+              enableAutomaticPrefixWarmUp,
+              !isPreviewMode,
+              operatingMode == .interview,
+              settings.apiBackend == .geminiDeveloper,
+              let apiKey = effectiveAPIKey else {
+            return
+        }
+
+        let mode = effectiveInterviewMode
+        let model = resolveReasonerModel(for: mode, hasScreenAttachment: false, isDebug: false)
+        guard GeminiModel.isSupportedGemini4OrNewer(model.id) else { return }
+
+        let memoryContext = buildCurrentMemoryContext(for: mode, activeQuery: nil)
+        let promptContext = effectivePromptContext(base: settings.context)
+        let templateRequest = core.promptBuilder.buildRequest(
+            backend: settings.apiBackend,
+            question: "Interview session initialized.",
+            transcript: [],
+            context: promptContext,
+            model: model,
+            thinkingLevel: .low,
+            includeThoughts: false,
+            temperature: settings.temperature,
+            screenJPEGs: [],
+            audioWAV: nil,
+            clipboard: nil,
+            activeWindow: nil,
+            memoryContext: memoryContext,
+            preset: activePresetProfile,
+            fallbackModelIDs: []
+        )
+
+        guard let staticSystem = templateRequest.systemInstruction?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !staticSystem.isEmpty,
+              MemoryBudgeter.estimateTokens(for: staticSystem) >= Self.minimumPrefixWarmUpEstimatedTokens else {
+            return
+        }
+
+        if let existing = prefillAnchor,
+           Self.modelVersionMatchesRequested(existing.modelID, requested: model.id),
+           existing.systemInstruction == staticSystem {
+            isPrefixCacheWarmed = true
+            return
+        }
+
+        prefillWarmUpEpoch &+= 1
+        let epoch = prefillWarmUpEpoch
+        prefillWarmUpTask?.cancel()
+        isPrefixCacheWarmed = false
+
+        let warmUpRequest = GeminiRequest(
+            backend: settings.apiBackend,
+            modelID: model.id,
+            systemInstruction: staticSystem,
+            messages: [
+                GeminiMessage(
+                    role: .user,
+                    text: "Interview session initialized. Acknowledge readiness in one word: OK."
+                ),
+            ],
+            temperature: 0.0,
+            maxOutputTokens: 128,
+            thinkingLevel: .low,
+            includeThoughts: false,
+            fallbackModelIDs: [],
+            previousInteractionID: nil,
+            preferInteractionsAPI: true
+        )
+
+        let client = core.geminiClient
+        prefillWarmUpTask = Task { [weak self] in
+            guard let response = try? await client.generateContent(warmUpRequest, apiKey: apiKey),
+                  !Task.isCancelled else {
+                return
+            }
+            guard let interactionID = response.interactionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !interactionID.isEmpty else {
+                return
+            }
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.operatingMode == .interview,
+                      self.prefillWarmUpEpoch == epoch else {
+                    return
+                }
+                self.prefillAnchor = (
+                    modelID: model.id,
+                    systemInstruction: staticSystem,
+                    interactionID: interactionID
+                )
+                self.isPrefixCacheWarmed = true
+            }
+        }
+    }
+
+    private func invalidatePrefixCacheAnchor() {
+        prefillWarmUpEpoch &+= 1
+        prefillWarmUpTask?.cancel()
+        prefillWarmUpTask = nil
+        prefillAnchor = nil
+        isPrefixCacheWarmed = false
+        // Clear server-side interaction anchors on historical answers so mode transitions,
+        // preset switches (e.g. System Design -> LeetCode), or CV/memory/API-key edits can
+        // never chain onto stale server-side KV state.
+        for idx in answers.indices {
+            if answers[idx].interactionID != nil || answers[idx].interactionContextHash != nil {
+                answers[idx].interactionID = nil
+                answers[idx].interactionContextHash = nil
+            }
+        }
+    }
+
+    private func resolveInteractionsCacheRequest(
+        _ request: GeminiRequest,
+        previousAnswerForDiff: SuggestedAnswer?
+    ) -> GeminiRequest {
+        let useInteractions = settings.enablePrefixCachePrefill
+            && request.backend == .geminiDeveloper
+            && request.responseJsonSchema == nil
+            && request.responseMimeType == nil
+            && GeminiModel.isSupportedGemini4OrNewer(request.modelID)
+
+        guard useInteractions else {
+            return request
+        }
+
+        var previousInteractionID = request.previousInteractionID
+        var historyAnchored = request.historyAnchoredByPreviousInteraction
+        let requestContextHash = Self.systemContextHash(for: request.systemInstruction)
+
+        if previousInteractionID == nil {
+            // 1. Follow-up / Debug refinement: chain directly onto the prior answer's interaction
+            // ONLY when served by the same model AND matching the exact current systemInstruction hash
+            // so BOTH system preamble AND Turn-1 Q+A stay KV-cached without cross-preset/memory leaks.
+            if let prev = previousAnswerForDiff,
+               let prevID = prev.interactionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !prevID.isEmpty,
+               prev.fallbackNotice == nil,
+               prev.interactionContextHash == requestContextHash,
+               Self.modelVersionMatchesRequested(prev.modelID, requested: request.modelID) {
+                previousInteractionID = prevID
+                historyAnchored = true
+            } else if let anchor = prefillAnchor,
+                      Self.modelVersionMatchesRequested(anchor.modelID, requested: request.modelID),
+                      let systemText = request.systemInstruction?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !systemText.isEmpty,
+                      systemText == anchor.systemInstruction || systemText.hasPrefix(anchor.systemInstruction) {
+                // 2. Fresh question: branch from the clean warm-up anchor for instant Turn-1 KV-cache hit
+                // without carrying over prior unrelated Q&A history.
+                previousInteractionID = anchor.interactionID
+                historyAnchored = false
+            }
+        }
+
+        return request.withInteractionsCache(
+            previousInteractionID: previousInteractionID,
+            preferInteractionsAPI: true,
+            historyAnchoredByPreviousInteraction: historyAnchored
+        )
+    }
+
+    private static func systemContextHash(for systemInstruction: String?) -> String {
+        let normalized = (systemInstruction ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func modelVersionMatchesRequested(_ served: String, requested: String) -> Bool {
-        let s = (served.hasPrefix("models/") ? String(served.dropFirst("models/".count)) : served).lowercased()
-        let r = (requested.hasPrefix("models/") ? String(requested.dropFirst("models/".count)) : requested).lowercased()
-        return s == r || s.hasPrefix(r) || r.hasPrefix(s)
+        let s = GeminiModel.canonicalModelID(served).lowercased()
+        let r = GeminiModel.canonicalModelID(requested).lowercased()
+        if s == r {
+            return true
+        }
+        // Google's endpoints report `gemini-helium` as the served version for `gemini-4-helium`.
+        if (s == "gemini-helium" && r == "gemini-4-helium")
+            || (s == "gemini-4-helium" && r == "gemini-helium") {
+            return true
+        }
+        // Only treat a `-<qualifier>` suffix as matching when it is a version/preview tag
+        // (e.g. `-001`, `-preview-05`, `-exp`, `-latest`), never a distinct tier (`-lite`, `-pro`, `-flash`, `-live`).
+        return matchesVersionQualifiedSuffix(longer: s, shorter: r)
+            || matchesVersionQualifiedSuffix(longer: r, shorter: s)
+    }
+
+    private static func matchesVersionQualifiedSuffix(longer: String, shorter: String) -> Bool {
+        guard !shorter.isEmpty, longer.hasPrefix(shorter + "-") else {
+            return false
+        }
+        let suffix = String(longer.dropFirst(shorter.count + 1))
+        guard let first = suffix.first else { return false }
+        if let ascii = first.asciiValue, ascii >= 48 && ascii <= 57 {
+            return true // e.g., -001, -20260401
+        }
+        let allowedQualifierPrefixes = ["preview", "exp", "latest", "rc", "beta", "alpha"]
+        return allowedQualifierPrefixes.contains { prefix in
+            suffix == prefix || suffix.hasPrefix(prefix + "-") || suffix.hasPrefix(prefix + ".")
+        }
     }
 
     private static func compactModeLabel(_ mode: InterviewMode) -> String {

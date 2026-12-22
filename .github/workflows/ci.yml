@@ -14,9 +14,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint-and-static-checks:
+    name: Static Validation & Packaging Scripts (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell scripts and showcase JS
+        run: |
+          for script in Scripts/*.sh; do
+            bash -n "${script}"
+          done
+          node --check site/app.js
+
+      - name: Verify Info.plist stealth defaults
+        run: |
+          python3 - <<'PY'
+          import plistlib, sys
+          with open("Resources/Info.plist", "rb") as f:
+              plist = plistlib.load(f)
+          if plist.get("LSUIElement") is not True:
+              sys.exit(f"Error: Resources/Info.plist LSUIElement must be true (got {plist.get('LSUIElement')!r}).")
+          version = plist.get("CFBundleShortVersionString", "")
+          if not version:
+              sys.exit("Error: CFBundleShortVersionString missing from Resources/Info.plist.")
+          print(f"Info.plist OK: LSUIElement=true, version={version}")
+          PY
+
+      - name: Validate Homebrew Cask generator
+        run: |
+          VERSION="$(python3 -c 'import pathlib, plistlib; print(plistlib.loads(pathlib.Path("Resources/Info.plist").read_bytes())["CFBundleShortVersionString"])')"
+          ./Scripts/render_homebrew_cask.sh \
+            --version "${VERSION}" \
+            --sha256 "0000000000000000000000000000000000000000000000000000000000000000" \
+            --output /tmp/interviewmate-ci.rb
+          ruby -c /tmp/interviewmate-ci.rb
+
   build-and-test:
-    name: Build, Unit Tests & Bundle Verification (macos-15)
-    runs-on: macos-15
+    name: Build, Unit Tests & Signed Bundle (macos-latest)
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,14 +64,7 @@ jobs:
           swift --version
           xcodebuild -version
 
-      - name: Validate shell scripts and showcase JS
-        run: |
-          for script in Scripts/*.sh; do
-            bash -n "${script}"
-          done
-          node --check site/app.js
-
-      - name: Verify Info.plist stealth defaults
+      - name: Lint Info.plist with plutil
         run: |
           plutil -lint Resources/Info.plist
           LSUI="$(plutil -extract LSUIElement raw Resources/Info.plist)"
@@ -53,11 +83,3 @@ jobs:
           ./Scripts/bundle_app.sh release
           plutil -lint build/InterviewMate.app/Contents/Info.plist
           codesign --verify --deep --strict build/InterviewMate.app
-
-      - name: Validate Homebrew Cask generator
-        run: |
-          ./Scripts/render_homebrew_cask.sh \
-            --version "$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)" \
-            --sha256 "0000000000000000000000000000000000000000000000000000000000000000" \
-            --output /tmp/interviewmate-ci.rb
-          ruby -c /tmp/interviewmate-ci.rb

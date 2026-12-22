@@ -732,6 +732,14 @@ public struct MaintenanceStudioView: View {
                     ) { newValue in
                         viewModel.setIncludeThoughts(newValue)
                     }
+
+                    InlineToggleRow(
+                        title: "KV-Cache Prefix Prefill (Lower Cost)",
+                        subtitle: "Prefills static preamble & decks via Gemini 4 Interactions (~40–50% lower input cost, +~0.6s TTFT).",
+                        isOn: viewModel.settings.enablePrefixCachePrefill
+                    ) { newValue in
+                        viewModel.setEnablePrefixCachePrefill(newValue)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
