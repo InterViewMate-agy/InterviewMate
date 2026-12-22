@@ -1367,4 +1367,216 @@ final class InterviewSessionViewModelTests: XCTestCase {
 
         await vm.shutdown()
     }
+
+    // MARK: - 18. Security & Concurrency Audit Regression Tests
+
+    func testPersistenceCancellationDeleteResurrectionAndFlushBarrier() async throws {
+        let harness = ViewModelTestHarness()
+        let vm = harness.viewModel
+
+        // 1. Synchronous createSession + deleteSession must NEVER let cancelled create task resurrect deleted session
+        let ephemeral = vm.createSession(company: "DeleteMeImmediately", role: "SWE", roundMode: .coding)
+        vm.deleteSession(id: ephemeral.id)
+        await vm.flushPendingSaves()
+
+        XCTAssertNil(try harness.memoryStore.loadSession(id: ephemeral.id), "Deleted session must not be resurrected by cancelled createSession task")
+        XCTAssertNil(try harness.memoryStore.activeSessionID(), "activeSessionID must stay nil after deleting the only session")
+
+        // 2. Back-to-back non-debounced settings saves followed by flushPendingSaves must persist ONLY the newest value
+        XCTAssertTrue(vm.selectReasonerModel("gemini-4-hydrogen"))
+        XCTAssertTrue(vm.selectReasonerModel("gemini-4-neon"))
+        await vm.flushPendingSaves()
+        XCTAssertEqual(harness.settingsStore.load().selectedModelID, "gemini-4-neon")
+
+        // 3. Repeated saveActiveSession(debounced: false) + flushPendingSaves must drain in-flight persistenceQueue writes
+        let kept = vm.createSession(company: "InitialCo", role: "Eng", roundMode: .coding)
+        await vm.flushPendingSaves()
+
+        let barrierState = OSAllocatedUnfairLock(initialState: (entered: false, exited: false))
+        harness.memoryStore.setSaveSessionTiming(
+            delaySeconds: 0.06,
+            onEnter: { barrierState.withLock { $0.entered = true } },
+            onExit: { barrierState.withLock { $0.exited = true } }
+        )
+        vm.updateActiveSessionMetadata(company: "UpdatedCo", debounced: false)
+        let enteredSave = await waitUntil { barrierState.withLock { $0.entered } }
+        XCTAssertTrue(enteredSave)
+
+        // pendingSessionToSave is already nil at this point — flushPendingSaves() MUST still wait for persistenceQueue to drain!
+        await vm.flushPendingSaves()
+        XCTAssertTrue(barrierState.withLock { $0.exited }, "flushPendingSaves must wait for in-flight persistenceQueue writes to complete")
+        harness.memoryStore.setSaveSessionTiming(delaySeconds: 0)
+
+        let reloaded = try XCTUnwrap(try harness.memoryStore.loadSession(id: kept.id))
+        XCTAssertEqual(reloaded.companyName, "UpdatedCo")
+
+        await vm.shutdown()
+    }
+
+    func testStaleMaintenanceStealthAuditCannotPoisonInterviewMode() async throws {
+        let harness = ViewModelTestHarness()
+        let vm = harness.viewModel
+
+        let maintenanceAuditGate = AsyncGate()
+        harness.windowGuard.nextAuditCompliant = false
+        harness.windowGuard.auditGate = maintenanceAuditGate
+
+        let staleAuditTask = Task { @MainActor in
+            await vm.runStealthAudit(includeVisualCaptureTest: false)
+        }
+        await maintenanceAuditGate.waitUntilEntered()
+
+        // Transition into Interview Mode while Maintenance audit is still suspended
+        harness.windowGuard.nextAuditCompliant = true
+        await vm.enterInterviewMode(preset: .leetcode)
+
+        let interviewAuditRan = await waitUntil {
+            vm.stealthAuditReport?.allWindowsCompliant == true
+        }
+        XCTAssertTrue(interviewAuditRan, "Interview Mode audit must not be skipped when stale Maintenance audit was pending")
+
+        // Release stale Maintenance audit — must NOT overwrite Interview Mode compliant report!
+        await maintenanceAuditGate.open()
+        await staleAuditTask.value
+
+        XCTAssertEqual(vm.stealthAuditReport?.allWindowsCompliant, true)
+        XCTAssertTrue(vm.isStealthCompliant)
+
+        await vm.shutdown()
+    }
+
+    func testStaleLiveObserverScreenInspectionDroppedAfterStopListening() async throws {
+        var settings = AppSettings.default
+        settings.visionTriggerMode = .dynamicOnDemand
+        let harness = ViewModelTestHarness(settings: settings)
+        let vm = harness.viewModel
+
+        let dualGate = AsyncGate()
+        harness.screenCapture.setDualShotGate(dualGate)
+
+        await vm.startListening()
+        harness.liveClient.emit(.stateChanged(.ready))
+        harness.liveClient.emit(.screenInspectionRequested(callID: "stale-call-1", reason: "Check board"))
+        await dualGate.waitUntilEntered()
+
+        // Stop listening while screen capture is suspended
+        await vm.stopListening()
+        let responsesAtStop = harness.liveClient.sentToolResponses.count
+        let framesAtStop = harness.liveClient.sentVideoFrames.count
+
+        // Restart a fresh listening session before releasing stale capture
+        await vm.startListening()
+        harness.liveClient.emit(.stateChanged(.ready))
+
+        await dualGate.open()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(harness.liveClient.sentToolResponses.count, responsesAtStop, "Stale inspect_screen must not send toolResponse into new session")
+        XCTAssertEqual(harness.liveClient.sentVideoFrames.count, framesAtStop, "Stale inspect_screen must not send video frame into new session")
+        XCTAssertNil(vm.statusBanner)
+
+        await vm.shutdown()
+    }
+
+    func testFollowUpThinkingClampedAndPresetCaptureModeAligned() async throws {
+        var settings = AppSettings.default
+        settings.enableModeAwareModelRouting = true
+        settings.enableAsyncLiveMemoryUpdates = false
+        settings.selectedModelID = "gemini-4-neon"       // supports .xhigh
+        settings.screenAnalysisModelID = "gemini-4-carbon" // max .high, default .medium
+        settings.selectedPreset = .general
+        settings.thinkingLevel = .xhigh
+        let harness = ViewModelTestHarness(settings: settings)
+        let vm = harness.viewModel
+
+        vm.answers = [
+            SuggestedAnswer(
+                question: "Write LRU cache",
+                answerText: "Use map + doubly linked list.",
+                modelID: "gemini-4-carbon",
+                mode: .coding,
+                isStreaming: false
+            )
+        ]
+
+        // Follow-up routes to gemini-4-carbon (because previous.mode == .coding) and MUST clamp .xhigh via effectiveThinkingLevel
+        await vm.submitQuickQuestion("What is space complexity?")
+        let followDone = await waitUntil { !(vm.currentAnswer?.isStreaming ?? true) }
+        XCTAssertTrue(followDone)
+        let followReq = try XCTUnwrap(harness.geminiClient.recordedRequests.last)
+        XCTAssertEqual(followReq.modelID, "gemini-4-carbon")
+        XCTAssertEqual(followReq.thinkingLevel, .medium, "Follow-up request must clamp thinkingLevel to routed model's supported levels")
+
+        // Entering Interview Mode with preset + mismatched session roundMode must keep preset's interviewMode for captureScreenAndSolve
+        let generalSession = vm.createSession(company: "Databricks", role: "Staff", roundMode: .general)
+        await vm.flushPendingSaves()
+        vm.selectPreset(.leetcode) // temporary change so sessionID switch reloads generalSession
+        await vm.enterInterviewMode(preset: .systemDesign, sessionID: generalSession.id)
+        await vm.captureScreenAndSolve()
+        let capDone = await waitUntil { !(vm.currentAnswer?.isStreaming ?? true) }
+        XCTAssertTrue(capDone)
+        XCTAssertEqual(vm.currentAnswer?.mode, .systemDesign)
+
+        await vm.shutdown()
+    }
+
+    func testLockedInterviewModeBlocksAdditionalMutatorsAndStaleCVExtraction() async throws {
+        let harness = ViewModelTestHarness()
+        let vm = harness.viewModel
+
+        // Stale CV extraction cancelled/dropped when CV deleted mid-flight
+        let doc = try XCTUnwrap(
+            vm.upsertContextDocument(
+                kind: .cvResume,
+                title: "CV",
+                filename: "cv.pdf",
+                extractedText: "Staff Distributed Systems CV"
+            )?.record
+        )
+        let cvGate = AsyncGate()
+        harness.memoryOrchestrator.setCVExtraction(
+            gate: cvGate,
+            results: [
+                MemoryPromotionCandidate(
+                    category: .project,
+                    title: "Stale Project",
+                    proposedContent: "Should not appear after CV delete",
+                    rationale: "Stale"
+                )
+            ]
+        )
+        let extractTask = Task { @MainActor in
+            await vm.extractProfileCardsFromCV()
+        }
+        await cvGate.waitUntilEntered()
+        vm.deleteContextDocument(id: doc.id)
+        await cvGate.open()
+        await extractTask.value
+        XCTAssertTrue(vm.cvProfileCandidates.isEmpty, "Deleting CV during extraction must drop stale CV candidates")
+
+        // Enter Interview Mode and verify additional guarded mutators strictly no-op
+        await vm.enterInterviewMode(preset: .leetcode)
+        let origThoughts = vm.settings.includeThoughts
+        let origAutoDel = vm.settings.autoDelegateFromObserver
+        let origAsyncLive = vm.settings.enableAsyncLiveMemoryUpdates
+        let origClip = vm.settings.includeClipboardContext
+        let origWin = vm.settings.includeActiveWindowContext
+
+        vm.setIncludeThoughts(!origThoughts)
+        vm.setAutoDelegateFromObserver(!origAutoDel)
+        vm.setEnableAsyncLiveMemoryUpdates(!origAsyncLive)
+        vm.setIncludeClipboardContext(!origClip)
+        vm.setIncludeActiveWindowContext(!origWin)
+        vm.setActiveSessionRoundMode(.behavioral)
+        vm.updateActiveSessionMetadata(company: "BlockedCo", role: "BlockedRole", jobDescription: "BlockedJD", debounced: false)
+
+        XCTAssertEqual(vm.settings.includeThoughts, origThoughts)
+        XCTAssertEqual(vm.settings.autoDelegateFromObserver, origAutoDel)
+        XCTAssertEqual(vm.settings.enableAsyncLiveMemoryUpdates, origAsyncLive)
+        XCTAssertEqual(vm.settings.includeClipboardContext, origClip)
+        XCTAssertEqual(vm.settings.includeActiveWindowContext, origWin)
+        XCTAssertNil(vm.activeSession)
+
+        await vm.shutdown()
+    }
 }

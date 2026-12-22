@@ -730,8 +730,7 @@ public struct MaintenanceStudioView: View {
                         subtitle: "Capture model thought summaries behind the quiet Thoughts toggle.",
                         isOn: viewModel.settings.includeThoughts
                     ) { newValue in
-                        viewModel.settings.includeThoughts = newValue
-                        viewModel.persistSettings(debounced: false)
+                        viewModel.setIncludeThoughts(newValue)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1085,32 +1084,28 @@ public struct MaintenanceStudioView: View {
                         subtitle: "Automatically stream answers when Gemini 4 Live detects a question.",
                         isOn: viewModel.settings.autoDelegateFromObserver
                     ) {
-                        viewModel.settings.autoDelegateFromObserver = $0
-                        viewModel.persistSettings(debounced: false)
+                        viewModel.setAutoDelegateFromObserver($0)
                     }
                     InlineToggleRow(
                         title: "Async Live Local Memory Updates",
                         subtitle: "Track commitments & constraints off the critical path (0ms TTFT impact).",
                         isOn: viewModel.settings.enableAsyncLiveMemoryUpdates
                     ) {
-                        viewModel.settings.enableAsyncLiveMemoryUpdates = $0
-                        viewModel.persistSettings(debounced: false)
+                        viewModel.setEnableAsyncLiveMemoryUpdates($0)
                     }
                     InlineToggleRow(
                         title: "Include Clipboard Context",
                         subtitle: "Zero-indicator pasteboard awareness for copied code snippets.",
                         isOn: viewModel.settings.includeClipboardContext
                     ) {
-                        viewModel.settings.includeClipboardContext = $0
-                        viewModel.persistSettings(debounced: false)
+                        viewModel.setIncludeClipboardContext($0)
                     }
                     InlineToggleRow(
                         title: "Include Active App / Window",
                         subtitle: "Attach foreground app title (e.g. CoderPad, Xcode, Zoom).",
                         isOn: viewModel.settings.includeActiveWindowContext
                     ) {
-                        viewModel.settings.includeActiveWindowContext = $0
-                        viewModel.persistSettings(debounced: false)
+                        viewModel.setIncludeActiveWindowContext($0)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

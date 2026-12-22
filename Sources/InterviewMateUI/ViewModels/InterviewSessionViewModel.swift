@@ -154,6 +154,15 @@ private actor PersistenceSerialQueue {
     func perform(_ work: @escaping @Sendable () -> Void) {
         work()
     }
+
+    func performReturning<T: Sendable>(_ work: @escaping @Sendable () -> T) -> T {
+        work()
+    }
+}
+
+private struct SessionPersistenceState: Sendable {
+    var generation: UInt64 = 0
+    var deletedIDs: Set<UUID> = []
 }
 
 @MainActor
@@ -346,6 +355,8 @@ public final class InterviewSessionViewModel {
     // MARK: - Non-Observed Internal Bookkeeping, Epochs & Background Queues
 
     @ObservationIgnored private let persistenceQueue = PersistenceSerialQueue()
+    @ObservationIgnored private let settingsPersistenceGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    @ObservationIgnored private let sessionPersistenceGate = OSAllocatedUnfairLock<SessionPersistenceState>(initialState: SessionPersistenceState())
     @ObservationIgnored private let globalPersistenceGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     @ObservationIgnored private var liveEventsTask: Task<Void, Never>?
     @ObservationIgnored private var audioStreamTask: Task<Void, Never>?
@@ -378,6 +389,7 @@ public final class InterviewSessionViewModel {
     @ObservationIgnored private var requestEpoch: UInt64 = 0
     @ObservationIgnored private var listeningEpoch: UInt64 = 0
     @ObservationIgnored private var sessionSelectionEpoch: UInt64 = 0
+    @ObservationIgnored private var stealthAuditEpoch: UInt64 = 0
     @ObservationIgnored private var isTransitioningOperatingMode = false
 
     @ObservationIgnored private var cachedStoredAPIKey: String?
@@ -746,12 +758,9 @@ public final class InterviewSessionViewModel {
         selectSessionTask = nil
         sessionSelectionEpoch &+= 1
 
-        if let preset {
-            selectPreset(preset)
-        }
-
         if useScratchSession {
             activeSession = nil
+            sessionPersistenceGate.withLock { $0.generation &+= 1 }
             try? core.memoryStore.setActiveSessionID(nil)
         } else if let sessionID, activeSession?.id != sessionID {
             await flushPendingSaves()
@@ -760,6 +769,10 @@ public final class InterviewSessionViewModel {
                 try? core.memoryStore.setActiveSessionID(sessionID)
                 syncSettingsContext(from: loaded, debounced: false)
             }
+        }
+
+        if let preset {
+            selectPreset(preset)
         }
 
         await flushPendingSaves()
@@ -775,6 +788,8 @@ public final class InterviewSessionViewModel {
         suppressedAutoExpandGenerationID = nil
         manualFallbackStepIndex = nil
         statusBanner = nil
+        stealthAuditEpoch &+= 1
+        isRunningStealthAudit = false
         stealthAuditReport = nil
         activeWhisper = nil
         lastDismissedWhisper = nil
@@ -824,7 +839,7 @@ public final class InterviewSessionViewModel {
         // Refresh stealth audit against live Interview Mode WindowServer state
         Task { @MainActor [weak self] in
             guard let self, self.operatingMode == .interview else { return }
-            await self.runStealthAudit(includeVisualCaptureTest: false)
+            await self.runStealthAudit(includeVisualCaptureTest: false, force: true)
         }
     }
 
@@ -876,6 +891,8 @@ public final class InterviewSessionViewModel {
         isHUDVisible = platform.windowController.isVisible
 
         platform.windowGuard.stop()
+        stealthAuditEpoch &+= 1
+        isRunningStealthAudit = false
 
         operatingMode = .maintenance
         refreshConnectedDisplays()
@@ -930,6 +947,8 @@ public final class InterviewSessionViewModel {
 
     public func shutdown() async {
         requestEpoch &+= 1
+        stealthAuditEpoch &+= 1
+        isRunningStealthAudit = false
         activeGenerationID = nil
         cancelAmbientTimers()
         platform.windowController.onHoverChanged = nil
@@ -975,24 +994,44 @@ public final class InterviewSessionViewModel {
         let globalSnapshot = pendingGlobalToSave
         pendingGlobalToSave = nil
 
-        guard shouldSaveSettings || sessionSnapshot != nil || globalSnapshot != nil else { return }
+        guard shouldSaveSettings || sessionSnapshot != nil || globalSnapshot != nil else {
+            await persistenceQueue.perform {}
+            return
+        }
 
         let settingsStore = core.settingsStore
         let memoryStore = core.memoryStore
-        let gate = globalPersistenceGate
-        let globalGen: UInt64? = globalSnapshot != nil
-            ? gate.withLock { state in state &+= 1; return state }
+        let settingsGate = settingsPersistenceGate
+        let sessionGate = sessionPersistenceGate
+        let globalGate = globalPersistenceGate
+
+        let settingsGen: UInt64? = shouldSaveSettings
+            ? settingsGate.withLock { state in state &+= 1; return state }
             : nil
+        let sessionGen: UInt64? = sessionSnapshot != nil
+            ? sessionGate.withLock { state in state.generation &+= 1; return state.generation }
+            : nil
+        let globalGen: UInt64? = globalSnapshot != nil
+            ? globalGate.withLock { state in state &+= 1; return state }
+            : nil
+
         await persistenceQueue.perform {
-            if shouldSaveSettings {
-                settingsStore.save(settingsSnapshot)
+            if shouldSaveSettings, let settingsGen {
+                settingsGate.withLock { latest in
+                    guard settingsGen == latest else { return }
+                    settingsStore.save(settingsSnapshot)
+                }
             }
-            if let sessionSnapshot {
-                try? memoryStore.saveSession(sessionSnapshot)
-                try? memoryStore.setActiveSessionID(sessionSnapshot.id)
+            if let sessionSnapshot, let sessionGen {
+                sessionGate.withLock { state in
+                    guard sessionGen == state.generation,
+                          !state.deletedIDs.contains(sessionSnapshot.id) else { return }
+                    try? memoryStore.saveSession(sessionSnapshot)
+                    try? memoryStore.setActiveSessionID(sessionSnapshot.id)
+                }
             }
             if let globalSnapshot, let globalGen {
-                gate.withLock { latest in
+                globalGate.withLock { latest in
                     guard globalGen == latest else { return }
                     try? memoryStore.saveGlobalMemory(globalSnapshot)
                 }
@@ -1005,17 +1044,24 @@ public final class InterviewSessionViewModel {
         pendingSettingsSave = true
         let snapshot = settings
         let settingsStore = core.settingsStore
+        let settingsGate = settingsPersistenceGate
+        let gen = settingsGate.withLock { state in
+            state &+= 1
+            return state
+        }
 
         settingsSaveTask?.cancel()
         settingsSaveTask = Task { [weak self] in
             if debounced {
                 try? await Task.sleep(for: .milliseconds(300))
-                if Task.isCancelled { return }
             }
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.pendingSettingsSave = false
             await self.persistenceQueue.perform {
-                settingsStore.save(snapshot)
+                settingsGate.withLock { latest in
+                    guard gen == latest else { return }
+                    settingsStore.save(snapshot)
+                }
             }
         }
     }
@@ -1090,20 +1136,30 @@ public final class InterviewSessionViewModel {
 
         guard !isPreviewMode else { return }
         pendingSessionToSave = session
+        let sessionID = session.id
         let memoryStore = core.memoryStore
+        let sessionGate = sessionPersistenceGate
+        let gen = sessionGate.withLock { state in
+            state.generation &+= 1
+            state.deletedIDs.remove(sessionID)
+            return state.generation
+        }
 
         sessionSaveTask?.cancel()
         sessionSaveTask = Task { [weak self] in
             if debounced {
                 try? await Task.sleep(for: .milliseconds(300))
-                if Task.isCancelled { return }
             }
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             let snapshot = self.pendingSessionToSave ?? session
             self.pendingSessionToSave = nil
             await self.persistenceQueue.perform {
-                try? memoryStore.saveSession(snapshot)
-                try? memoryStore.setActiveSessionID(snapshot.id)
+                sessionGate.withLock { state in
+                    guard gen == state.generation,
+                          !state.deletedIDs.contains(snapshot.id) else { return }
+                    try? memoryStore.saveSession(snapshot)
+                    try? memoryStore.setActiveSessionID(snapshot.id)
+                }
             }
         }
     }
@@ -1130,9 +1186,8 @@ public final class InterviewSessionViewModel {
         globalSaveTask = Task { [weak self] in
             if debounced {
                 try? await Task.sleep(for: .milliseconds(300))
-                if Task.isCancelled { return }
             }
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             let toWrite = self.pendingGlobalToSave ?? snapshot
             self.pendingGlobalToSave = nil
             await self.persistenceQueue.perform {
@@ -1205,13 +1260,23 @@ public final class InterviewSessionViewModel {
         if !isPreviewMode {
             pendingSessionToSave = session
             let memoryStore = core.memoryStore
+            let sessionGate = sessionPersistenceGate
+            let gen = sessionGate.withLock { state in
+                state.generation &+= 1
+                state.deletedIDs.remove(session.id)
+                return state.generation
+            }
             sessionSaveTask?.cancel()
             sessionSaveTask = Task { [weak self] in
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 self.pendingSessionToSave = nil
                 await self.persistenceQueue.perform {
-                    try? memoryStore.saveSession(session)
-                    try? memoryStore.setActiveSessionID(session.id)
+                    sessionGate.withLock { state in
+                        guard gen == state.generation,
+                              !state.deletedIDs.contains(session.id) else { return }
+                        try? memoryStore.saveSession(session)
+                        try? memoryStore.setActiveSessionID(session.id)
+                    }
                 }
             }
         }
@@ -1235,8 +1300,12 @@ public final class InterviewSessionViewModel {
                     guard !Task.isCancelled, self.operatingMode == .maintenance, self.sessionSelectionEpoch == epoch else { return }
                     self.activeSession = loaded
                     let memoryStore = self.core.memoryStore
+                    let sessionGate = self.sessionPersistenceGate
                     await self.persistenceQueue.perform {
-                        try? memoryStore.setActiveSessionID(id)
+                        sessionGate.withLock { state in
+                            guard !state.deletedIDs.contains(id) else { return }
+                            try? memoryStore.setActiveSessionID(id)
+                        }
                     }
                     guard !Task.isCancelled, self.operatingMode == .maintenance, self.sessionSelectionEpoch == epoch else { return }
                     self.syncSettingsContext(from: loaded, debounced: false)
@@ -1267,7 +1336,11 @@ public final class InterviewSessionViewModel {
         }
 
         do {
-            try core.memoryStore.deleteSession(id: id)
+            try sessionPersistenceGate.withLock { state in
+                state.generation &+= 1
+                state.deletedIDs.insert(id)
+                try core.memoryStore.deleteSession(id: id)
+            }
             sessionSummaries.removeAll { $0.id == id }
             if activeSession?.id == id {
                 if let next = sessionSummaries.first,
@@ -1283,6 +1356,33 @@ public final class InterviewSessionViewModel {
         } catch {
             setMemoryStatus("Delete failed: \(error.localizedDescription)", isError: true)
         }
+    }
+
+    public func setActiveSessionRoundMode(_ mode: InterviewMode) {
+        guard operatingMode == .maintenance else { return }
+        ensureActiveSessionExists()
+        activeSession?.roundMode = mode
+        saveActiveSession(debounced: false)
+    }
+
+    public func updateActiveSessionMetadata(
+        company: String? = nil,
+        role: String? = nil,
+        jobDescription: String? = nil,
+        debounced: Bool = true
+    ) {
+        guard operatingMode == .maintenance else { return }
+        ensureActiveSessionExists()
+        if let company {
+            activeSession?.companyName = company
+        }
+        if let role {
+            activeSession?.roleTitle = role
+        }
+        if let jobDescription {
+            activeSession?.jobDescription = jobDescription
+        }
+        saveActiveSession(debounced: debounced)
     }
 
     public func updateSessionStatus(_ status: SessionLifecycleStatus) {
@@ -1396,24 +1496,32 @@ public final class InterviewSessionViewModel {
             } else {
                 // User switched to a different session while in-flight; persist cleanly to targetSessionID without corrupting activeSession
                 let memoryStore = core.memoryStore
-                let savedSummary: InterviewSessionSummary? = await Task.detached(priority: .utility) {
-                    guard var target = try? memoryStore.loadSession(id: targetSessionID) else { return nil }
-                    var mergedBrief = brief
-                    if let editedNotes = target.prepBrief?.customPrepNotes,
-                       !editedNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        mergedBrief.customPrepNotes = editedNotes
+                let sessionGate = sessionPersistenceGate
+                let savedSummary: InterviewSessionSummary? = await persistenceQueue.performReturning {
+                    sessionGate.withLock { state in
+                        guard !state.deletedIDs.contains(targetSessionID),
+                              var target = try? memoryStore.loadSession(id: targetSessionID) else {
+                            return nil
+                        }
+                        var mergedBrief = brief
+                        if let editedNotes = target.prepBrief?.customPrepNotes,
+                           !editedNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            mergedBrief.customPrepNotes = editedNotes
+                        }
+                        target.prepBrief = mergedBrief
+                        target.updatedAt = Date()
+                        try? memoryStore.saveSession(target)
+                        return target.summary
                     }
-                    target.prepBrief = mergedBrief
-                    target.updatedAt = Date()
-                    try? memoryStore.saveSession(target)
-                    return target.summary
-                }.value
-                if let savedSummary {
+                }
+                if operatingMode == .maintenance, let savedSummary {
                     upsertSessionSummaryInMemory(savedSummary)
                 }
             }
         } catch {
-            setMemoryStatus("Prep generation failed: \(error.localizedDescription)", isError: true)
+            if operatingMode == .maintenance {
+                setMemoryStatus("Prep generation failed: \(error.localizedDescription)", isError: true)
+            }
         }
     }
 
@@ -1442,7 +1550,11 @@ public final class InterviewSessionViewModel {
 
         liveMemoryUpdateTask = Task { [weak self] in
             // Serialize background memory updates without blocking answer streaming
-            await previousTask?.value
+            await withTaskCancellationHandler {
+                await previousTask?.value
+            } onCancel: {
+                previousTask?.cancel()
+            }
             guard let self, !Task.isCancelled else { return }
 
             // Re-snapshot AFTER awaiting previousTask so we never read stale liveMemory
@@ -1582,20 +1694,28 @@ public final class InterviewSessionViewModel {
                 )
             } else {
                 let memoryStore = core.memoryStore
-                let savedSummary: InterviewSessionSummary? = await Task.detached(priority: .utility) {
-                    guard var target = try? memoryStore.loadSession(id: targetSessionID) else { return nil }
-                    target.promotionCandidates = pendingCandidates
-                    target.status = .review
-                    target.updatedAt = Date()
-                    try? memoryStore.saveSession(target)
-                    return target.summary
-                }.value
-                if let savedSummary {
+                let sessionGate = sessionPersistenceGate
+                let savedSummary: InterviewSessionSummary? = await persistenceQueue.performReturning {
+                    sessionGate.withLock { state in
+                        guard !state.deletedIDs.contains(targetSessionID),
+                              var target = try? memoryStore.loadSession(id: targetSessionID) else {
+                            return nil
+                        }
+                        target.promotionCandidates = pendingCandidates
+                        target.status = .review
+                        target.updatedAt = Date()
+                        try? memoryStore.saveSession(target)
+                        return target.summary
+                    }
+                }
+                if operatingMode == .maintenance, let savedSummary {
                     upsertSessionSummaryInMemory(savedSummary)
                 }
             }
         } catch {
-            setMemoryStatus("Review generation failed: \(error.localizedDescription)", isError: true)
+            if operatingMode == .maintenance {
+                setMemoryStatus("Review generation failed: \(error.localizedDescription)", isError: true)
+            }
         }
     }
 
@@ -1975,7 +2095,10 @@ public final class InterviewSessionViewModel {
                 backend: settings.apiBackend,
                 apiKey: apiKey
             )
-            guard operatingMode == .maintenance else { return }
+            guard operatingMode == .maintenance,
+                  globalMemory.cvText.trimmingCharacters(in: .whitespacesAndNewlines) == cv else {
+                return
+            }
             cvProfileCandidates = candidates.map { item in
                 var copy = item
                 copy.status = .pending
@@ -1986,7 +2109,9 @@ public final class InterviewSessionViewModel {
                 isError: false
             )
         } catch {
-            setMemoryStatus("CV extraction failed: \(error.localizedDescription)", isError: true)
+            if operatingMode == .maintenance {
+                setMemoryStatus("CV extraction failed: \(error.localizedDescription)", isError: true)
+            }
         }
     }
 
@@ -2112,6 +2237,7 @@ public final class InterviewSessionViewModel {
     private func effectivePromptContext(base: InterviewContext) -> InterviewContext {
         var ctx = base
         let preset = activePresetProfile
+        ctx.interviewMode = effectiveInterviewMode
         ctx.answerStyle = preset.answerStyle
         if !preset.usesGlobalMemory {
             ctx.resumeSummary = ""
@@ -3097,6 +3223,41 @@ public final class InterviewSessionViewModel {
         persistSettings(debounced: false)
     }
 
+    public func setIncludeThoughts(_ enabled: Bool) {
+        guard operatingMode == .maintenance else { return }
+        guard settings.includeThoughts != enabled else { return }
+        settings.includeThoughts = enabled
+        persistSettings(debounced: false)
+    }
+
+    public func setAutoDelegateFromObserver(_ enabled: Bool) {
+        guard operatingMode == .maintenance else { return }
+        guard settings.autoDelegateFromObserver != enabled else { return }
+        settings.autoDelegateFromObserver = enabled
+        persistSettings(debounced: false)
+    }
+
+    public func setEnableAsyncLiveMemoryUpdates(_ enabled: Bool) {
+        guard operatingMode == .maintenance else { return }
+        guard settings.enableAsyncLiveMemoryUpdates != enabled else { return }
+        settings.enableAsyncLiveMemoryUpdates = enabled
+        persistSettings(debounced: false)
+    }
+
+    public func setIncludeClipboardContext(_ enabled: Bool) {
+        guard operatingMode == .maintenance else { return }
+        guard settings.includeClipboardContext != enabled else { return }
+        settings.includeClipboardContext = enabled
+        persistSettings(debounced: false)
+    }
+
+    public func setIncludeActiveWindowContext(_ enabled: Bool) {
+        guard operatingMode == .maintenance else { return }
+        guard settings.includeActiveWindowContext != enabled else { return }
+        settings.includeActiveWindowContext = enabled
+        persistSettings(debounced: false)
+    }
+
     public func selectPipelineMode(_ mode: AssistantPipelineMode) {
         guard operatingMode == .maintenance else { return }
         guard settings.pipelineMode != mode else { return }
@@ -3564,7 +3725,7 @@ public final class InterviewSessionViewModel {
             liveEventsTask = Task { [weak self] in
                 for await event in events {
                     guard let self, !Task.isCancelled else { break }
-                    self.handleLiveObserverEvent(event)
+                    self.handleLiveObserverEvent(event, epoch: epoch)
                 }
                 if !Task.isCancelled, let self, self.isListening, self.listeningEpoch == epoch {
                     self.liveSessionState = .disconnected
@@ -3658,13 +3819,15 @@ public final class InterviewSessionViewModel {
 
     /// Dispatches slow tool handlers (`inspect_screen`, `delegate_to_reasoner`) into tracked child tasks
     /// so `liveEventsTask` NEVER head-of-line blocks live transcripts, `goAway`, or `cancelledDelegation`.
-    private func handleLiveObserverEvent(_ event: LiveObserverEvent) {
+    private func handleLiveObserverEvent(_ event: LiveObserverEvent, epoch: UInt64) {
+        guard listeningEpoch == epoch else { return }
         switch event {
         case .stateChanged(let state):
             liveSessionState = state
             if state == .ready, let win = latestActiveWindow {
                 launchObserverToolTask { [weak self] in
-                    await self?.forwardActiveWindowToLiveObserver(win)
+                    guard let self, self.isListening, self.listeningEpoch == epoch else { return }
+                    await self.forwardActiveWindowToLiveObserver(win)
                 }
             }
 
@@ -3679,12 +3842,13 @@ public final class InterviewSessionViewModel {
 
         case .screenInspectionRequested(let callID, let reason):
             launchObserverToolTask { [weak self] in
-                await self?.handleScreenInspectionRequest(callID: callID, reason: reason)
+                await self?.handleScreenInspectionRequest(callID: callID, reason: reason, epoch: epoch)
             }
 
         case .delegatedQuestion(let delegated):
             let liveClient = core.liveClient
-            launchObserverToolTask {
+            launchObserverToolTask { [weak self] in
+                guard let self, self.isListening, self.listeningEpoch == epoch else { return }
                 try? await liveClient.sendToolResponseSilent(
                     callID: delegated.id,
                     functionName: "delegate_to_reasoner",
@@ -3694,7 +3858,8 @@ public final class InterviewSessionViewModel {
             if settings.autoDelegateFromObserver {
                 pendingDelegatedQuestion = nil
                 launchObserverToolTask { [weak self] in
-                    await self?.answerDelegatedQuestion(delegated)
+                    guard let self, self.isListening, self.listeningEpoch == epoch else { return }
+                    await self.answerDelegatedQuestion(delegated)
                 }
             } else {
                 pendingDelegatedQuestion = delegated
@@ -3723,11 +3888,13 @@ public final class InterviewSessionViewModel {
         }
     }
 
-    private func handleScreenInspectionRequest(callID: String, reason: String) async {
+    private func handleScreenInspectionRequest(callID: String, reason: String, epoch: UInt64) async {
+        guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
         lastScreenInspectionReason = reason
         lastScreenInspectionAt = Date()
 
         guard settings.visionTriggerMode != .off else {
+            guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
             try? await core.liveClient.sendToolResponseSilent(
                 callID: callID,
                 functionName: "inspect_screen",
@@ -3743,27 +3910,33 @@ public final class InterviewSessionViewModel {
                 reasonerMaxWidth: 1600,
                 reasonerQuality: 0.75
             )
+            guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
             latestSingleShotReasonerJPEG = (pair.reasonerJPEG, Date())
             try await core.liveClient.sendVideoFrameJPEG(pair.observerJPEG)
+            guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
             try await core.liveClient.sendToolResponseSilent(
                 callID: callID,
                 functionName: "inspect_screen",
                 result: "screen_frame_sent"
             )
         } catch {
+            guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
             do {
                 let single = try await platform.screenCapture.captureActiveDisplayJPEG(
                     maxWidth: 1024,
                     quality: 0.60
                 )
+                guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
                 latestSingleShotReasonerJPEG = (single, Date())
                 try await core.liveClient.sendVideoFrameJPEG(single)
+                guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
                 try await core.liveClient.sendToolResponseSilent(
                     callID: callID,
                     functionName: "inspect_screen",
                     result: "screen_frame_sent"
                 )
             } catch {
+                guard !Task.isCancelled, isListening, listeningEpoch == epoch else { return }
                 try? await core.liveClient.sendToolResponseSilent(
                     callID: callID,
                     functionName: "inspect_screen",
@@ -4274,7 +4447,7 @@ public final class InterviewSessionViewModel {
                 transcript: transcriptSegments,
                 context: promptContext,
                 model: model,
-                thinkingLevel: settings.thinkingLevel,
+                thinkingLevel: effectiveThinkingLevel(for: model),
                 includeThoughts: settings.includeThoughts,
                 temperature: settings.temperature,
                 screenJPEGs: stagedJPEGs,
@@ -4762,14 +4935,24 @@ public final class InterviewSessionViewModel {
 
     // MARK: - Stealth Audit & Permissions
 
-    public func runStealthAudit(includeVisualCaptureTest: Bool) async {
-        guard !isRunningStealthAudit else { return }
+    public func runStealthAudit(includeVisualCaptureTest: Bool, force: Bool = false) async {
+        guard force || !isRunningStealthAudit else { return }
+        if force {
+            stealthAuditEpoch &+= 1
+        }
+        let epoch = stealthAuditEpoch
+        let startingMode = operatingMode
         isRunningStealthAudit = true
-        defer { isRunningStealthAudit = false }
+        defer {
+            if stealthAuditEpoch == epoch {
+                isRunningStealthAudit = false
+            }
+        }
         platform.windowGuard.enforceAllWindows()
         let report = await platform.windowGuard.runSelfAudit(
             includeVisualCaptureTest: includeVisualCaptureTest
         )
+        guard !Task.isCancelled, stealthAuditEpoch == epoch, operatingMode == startingMode else { return }
         stealthAuditReport = report
         refreshPermissions()
     }
