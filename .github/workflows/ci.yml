@@ -5,6 +5,7 @@ on:
     branches: ["main"]
   push:
     branches: ["main"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -52,8 +53,12 @@ jobs:
           ruby -c /tmp/interviewmate-ci.rb
 
   build-and-test:
-    name: Build, Unit Tests & Signed arm64 Bundle (macos-15-intel)
-    runs-on: macos-15-intel
+    name: Build, Unit Tests & Signed arm64 Bundle (macOS arm64)
+    if: >-
+      github.repository == 'InterViewMate-agy/InterviewMate' &&
+      github.actor == 'InterViewMate-agy' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, macOS, ARM64, interviewmate-ci]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -17,7 +17,11 @@ permissions:
 jobs:
   build-and-release:
     name: Build & Publish macOS arm64 Installer (.pkg + .zip)
-    runs-on: macos-15-intel
+    if: >-
+      github.repository == 'InterViewMate-agy/InterviewMate' &&
+      github.actor == 'InterViewMate-agy' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, macOS, ARM64, interviewmate-ci]
     steps:
       - name: Validate manual release tag input
         if: github.event_name == 'workflow_dispatch'
