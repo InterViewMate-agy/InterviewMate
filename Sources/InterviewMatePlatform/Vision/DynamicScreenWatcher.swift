@@ -37,6 +37,14 @@ public final class DynamicScreenWatcher: ContinuousScreenWatcherProtocol, Sendab
         var isRunning: Bool = false
     }
 
+    private struct TeardownSnapshot: Sendable {
+        let didTeardown: Bool
+        let continuation: AsyncStream<DiffGatedFrame>.Continuation?
+        let pollingTask: Task<Void, Never>?
+        let settleTask: Task<Void, Never>?
+        let observer: ObserverBox?
+    }
+
     private let captureProvider: ImageCaptureProvider
     private let captureService: (any ScreenCaptureServiceProtocol)?
     private let stateLock = OSAllocatedUnfairLock(initialState: WatcherState())
@@ -83,7 +91,10 @@ public final class DynamicScreenWatcher: ContinuousScreenWatcherProtocol, Sendab
             bufferingPolicy: .bufferingNewest(8)
         )
 
-        let expectedSessionID: UInt64 = stateLock.withLock { state in
+        // Atomically supersede and extract any prior session inside the same lock that installs
+        // the new continuation so concurrent `start()` calls never leak or orphan a stream.
+        let (expectedSessionID, displaced) = stateLock.withLock { state -> (UInt64, TeardownSnapshot) in
+            let old = Self.extractTeardownSnapshot(&state, incrementSessionID: false)
             state.sessionID &+= 1
             state.nextCaptureSeq = 0
             state.latestAppliedSeq = 0
@@ -97,7 +108,11 @@ public final class DynamicScreenWatcher: ContinuousScreenWatcherProtocol, Sendab
                 heartbeatInterval: FrameDiffGate.defaultHeartbeatInterval
             )
             state.isRunning = true
-            return state.sessionID
+            return (state.sessionID, old)
+        }
+
+        if displaced.didTeardown {
+            Self.releaseResources(displaced)
         }
 
         streamContinuation.onTermination = { [weak self] _ in
@@ -399,45 +414,57 @@ public final class DynamicScreenWatcher: ContinuousScreenWatcherProtocol, Sendab
     }
 
     private func teardownSynchronously(matchingSessionID: UInt64?) {
-        let cleanup = stateLock.withLock { state -> (
-            didTeardown: Bool,
-            continuation: AsyncStream<DiffGatedFrame>.Continuation?,
-            pollingTask: Task<Void, Never>?,
-            settleTask: Task<Void, Never>?,
-            observer: ObserverBox?
-        ) in
+        let cleanup = stateLock.withLock { state -> TeardownSnapshot in
             if let matchingSessionID, state.sessionID != matchingSessionID {
-                return (false, nil, nil, nil, nil)
+                return TeardownSnapshot(
+                    didTeardown: false,
+                    continuation: nil,
+                    pollingTask: nil,
+                    settleTask: nil,
+                    observer: nil
+                )
             }
-            if matchingSessionID == nil {
-                state.sessionID &+= 1
-            }
-
-            let hasResources = state.isRunning
-                || state.continuation != nil
-                || state.pollingTask != nil
-                || state.settleTask != nil
-                || state.workspaceObserver != nil
-            guard hasResources else {
-                return (false, nil, nil, nil, nil)
-            }
-
-            let snap = (true, state.continuation, state.pollingTask, state.settleTask, state.workspaceObserver)
-            state.isRunning = false
-            state.continuation = nil
-            state.pollingTask = nil
-            state.settleTask = nil
-            state.workspaceObserver = nil
-            return snap
+            return Self.extractTeardownSnapshot(&state, incrementSessionID: matchingSessionID == nil)
         }
 
         guard cleanup.didTeardown else { return }
-        cleanup.pollingTask?.cancel()
-        cleanup.settleTask?.cancel()
-        if let observer = cleanup.observer?.value {
+        Self.releaseResources(cleanup)
+    }
+
+    private static func extractTeardownSnapshot(
+        _ state: inout WatcherState,
+        incrementSessionID: Bool
+    ) -> TeardownSnapshot {
+        if incrementSessionID {
+            state.sessionID &+= 1
+        }
+        let hasResources = state.isRunning
+            || state.continuation != nil
+            || state.pollingTask != nil
+            || state.settleTask != nil
+            || state.workspaceObserver != nil
+        let snap = TeardownSnapshot(
+            didTeardown: hasResources,
+            continuation: state.continuation,
+            pollingTask: state.pollingTask,
+            settleTask: state.settleTask,
+            observer: state.workspaceObserver
+        )
+        state.isRunning = false
+        state.continuation = nil
+        state.pollingTask = nil
+        state.settleTask = nil
+        state.workspaceObserver = nil
+        return snap
+    }
+
+    private static func releaseResources(_ snapshot: TeardownSnapshot) {
+        snapshot.pollingTask?.cancel()
+        snapshot.settleTask?.cancel()
+        if let observer = snapshot.observer?.value {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
-        cleanup.continuation?.finish()
+        snapshot.continuation?.finish()
     }
 }
 

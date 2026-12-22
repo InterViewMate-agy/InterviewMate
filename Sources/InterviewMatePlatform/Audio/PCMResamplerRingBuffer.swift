@@ -100,8 +100,9 @@ public final class PCMResamplerRingBuffer: Sendable {
         sampleRate: Int = PCMResamplerRingBuffer.targetSampleRate,
         maxDurationSeconds: Double = 20.0
     ) {
-        let clampedRate = max(sampleRate, 8_000)
-        let clampedDuration = max(maxDurationSeconds.isFinite ? maxDurationSeconds : 20.0, 1.0)
+        let clampedRate = min(max(sampleRate, 8_000), 384_000)
+        let finiteDuration = maxDurationSeconds.isFinite ? maxDurationSeconds : 20.0
+        let clampedDuration = min(max(finiteDuration, 1.0), 3_600.0)
         let rawCapacity = Int((Double(clampedRate) * clampedDuration).rounded()) * Self.bytesPerSample
         let alignedCapacity = max(rawCapacity - (rawCapacity % Self.bytesPerSample), Self.bytesPerSample)
 
@@ -303,7 +304,11 @@ public final class PCMResamplerRingBuffer: Sendable {
         sampleRate: Double = Double(PCMResamplerRingBuffer.targetSampleRate)
     ) -> AVAudioPCMBuffer? {
         let frameCount = data.count / 2
-        guard frameCount > 0 else { return nil }
+        guard frameCount > 0,
+              frameCount <= Int(UInt32.max),
+              sampleRate.isFinite,
+              sampleRate > 0
+        else { return nil }
 
         let format: AVAudioFormat?
         if sampleRate == Double(Self.targetSampleRate) {
@@ -406,6 +411,7 @@ final class AudioPCMResampler {
     func resampleToPCM16kMonoLE(_ inputBuffer: AVAudioPCMBuffer) -> Data {
         let inputFormat = inputBuffer.format
         guard inputBuffer.frameLength > 0,
+              inputFormat.sampleRate.isFinite,
               inputFormat.sampleRate > 0,
               inputFormat.channelCount > 0
         else {
@@ -432,7 +438,13 @@ final class AudioPCMResampler {
         }
 
         let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-        let estimatedFrames = max(AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 32, 64)
+        let rawEstimated = ceil(Double(inputBuffer.frameLength) * ratio)
+        guard rawEstimated.isFinite, rawEstimated >= 0 else {
+            return fallbackResample(inputBuffer)
+        }
+        let maxSafeFrames = Double(UInt32.max - 64)
+        let clampedEstimated = AVAudioFrameCount(min(rawEstimated, maxSafeFrames))
+        let estimatedFrames = max(clampedEstimated + 32, 64)
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: estimatedFrames) else {
             return Data()
         }
@@ -599,7 +611,7 @@ final class AudioPCMResampler {
         let inFrames = Int(inputBuffer.frameLength)
         let channels = Int(inputBuffer.format.channelCount)
         let inRate = inputBuffer.format.sampleRate
-        guard inFrames > 0, channels > 0, inRate > 0 else { return Data() }
+        guard inFrames > 0, channels > 0, inRate.isFinite, inRate > 0 else { return Data() }
 
         let stride = max(inputBuffer.stride, 1)
         var mono = [Float](repeating: 0, count: inFrames)
@@ -627,7 +639,10 @@ final class AudioPCMResampler {
             }
         }
 
-        let outFrames = max(Int((Double(inFrames) * targetFormat.sampleRate / inRate).rounded()), 1)
+        let rawOutFrames = (Double(inFrames) * targetFormat.sampleRate / inRate).rounded()
+        guard rawOutFrames.isFinite, rawOutFrames >= 0 else { return Data() }
+        let maxReasonableFrames = Double(max(inFrames, 1)) * 64.0
+        let outFrames = max(Int(min(rawOutFrames, maxReasonableFrames)), 1)
         var resampled = [Float](repeating: 0, count: outFrames)
         let step = Double(inFrames) / Double(outFrames)
         for i in 0..<outFrames {
@@ -641,7 +656,11 @@ final class AudioPCMResampler {
     }
 
     private func cachedFormat(for asbd: AudioStreamBasicDescription) -> AVAudioFormat? {
-        guard asbd.mSampleRate > 0, asbd.mChannelsPerFrame > 0, asbd.mBytesPerFrame > 0 else {
+        guard asbd.mSampleRate.isFinite,
+              asbd.mSampleRate > 0,
+              asbd.mChannelsPerFrame > 0,
+              asbd.mBytesPerFrame > 0
+        else {
             return nil
         }
         let key = ASBDKey(asbd)
@@ -667,15 +686,33 @@ struct PCMChunkAccumulator {
         self.chunkSizeBytes = max(chunkSizeBytes - (chunkSizeBytes % 2), 2)
     }
 
+    /// Number of buffered bytes not yet emitted as a full chunk.
+    var pendingByteCount: Int {
+        pending.count
+    }
+
+    /// Start index of the pending buffer. Stays `0` after every `append` so consumed
+    /// bytes never accumulate in the backing storage of a long-running capture session.
+    var pendingStartIndex: Int {
+        pending.startIndex
+    }
+
     mutating func append(_ pcmData: Data) -> [Data] {
         guard !pcmData.isEmpty else { return [] }
         pending.append(pcmData)
 
         var emitted: [Data] = []
-        while pending.count >= chunkSizeBytes {
-            let chunk = Data(pending.prefix(chunkSizeBytes))
-            pending.removeFirst(chunkSizeBytes)
-            emitted.append(chunk)
+        var offset = pending.startIndex
+        while pending.endIndex - offset >= chunkSizeBytes {
+            let next = offset + chunkSizeBytes
+            emitted.append(Data(pending[offset..<next]))
+            offset = next
+        }
+        if offset != pending.startIndex {
+            // `Data.removeFirst(_:)` only re-slices (it never frees the consumed prefix), so a
+            // capture session would retain every byte ever appended. Copy the < 1 chunk
+            // remainder into fresh zero-based storage instead.
+            pending = Data(pending[offset..<pending.endIndex])
         }
         return emitted
     }

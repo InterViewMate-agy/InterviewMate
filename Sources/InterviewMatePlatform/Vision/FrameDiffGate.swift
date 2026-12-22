@@ -85,7 +85,9 @@ public struct FrameDiffGate: Sendable, Equatable {
 
         let changedRatio = Double(changedPixels) / Double(count)
         let meanAbsDiff = Double(totalAbsDiff) / (Double(count) * 255.0)
-        let elapsed = lastEmittedDate.map { now.timeIntervalSince($0) } ?? .infinity
+        let rawElapsed = lastEmittedDate.map { now.timeIntervalSince($0) } ?? .infinity
+        // Treat backward wall-clock jumps (NTP/manual adjustment) as unthrottled so vision never wedges.
+        let elapsed = rawElapsed < 0 ? .infinity : rawElapsed
 
         if elapsed < effectiveMinInterval {
             return FrameDiffDecision(

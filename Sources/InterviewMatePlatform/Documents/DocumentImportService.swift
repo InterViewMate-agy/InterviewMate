@@ -27,7 +27,8 @@ public final class DocumentImportService: DocumentImportServiceProtocol, Sendabl
         pdfPageLimit: Int = DocumentImportService.maxPDFPages,
         characterLimit: Int = DocumentImportService.maxExtractedCharacters
     ) {
-        self.maxBytes = max(1, maxBytes)
+        // Reserve headroom for the `maxBytes + 1` over-read probe so `Int.max` cannot trap.
+        self.maxBytes = min(max(1, maxBytes), Int.max - 1)
         self.pdfPageLimit = max(1, pdfPageLimit)
         self.characterLimit = max(1, characterLimit)
     }

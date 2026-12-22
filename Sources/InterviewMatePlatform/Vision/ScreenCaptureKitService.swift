@@ -314,7 +314,9 @@ public final class ScreenCaptureKitService: ScreenCaptureServiceProtocol, Sendab
 
         let content: SCShareableContent
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            // Query `onScreenWindowsOnly: false` so `content.applications` still includes our own
+            // `SCRunningApplication` even when the HUD is temporarily hidden via `⌥⇧H`.
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         } catch {
             throw PlatformError.screenCaptureFailed("Unable to enumerate displays: \(error.localizedDescription)")
         }
